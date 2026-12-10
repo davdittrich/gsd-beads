@@ -26,7 +26,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/davdittrich/sota-numerics.git",
-        "sha": "004ff409b53320083abc693d81b8c154b1a34708"
+        "sha": "e2152fc8000e865689ac44fc9b5efc1cc47c3ed4"
       },
       "description": "Makes GSD compare mechanisms before execution and keeps numerical precision and measured performance visible through shipping: four advisory prompts, plus a blocking plan:post gate that requires a compliant Alternatives Considered section on every plan in a phase."
     },
