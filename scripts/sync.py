@@ -2089,7 +2089,7 @@ def _epic_description(objective):
 
 def _is_open(row):
     """Open means not closed. Never a `bd list --status` allow-list, and list
-    with `--all`: bd's default also hides pinned and custom-status beads."""
+    with `--all`: bd's default also hides pinned beads."""
     return row.get("status") != "closed"
 
 
