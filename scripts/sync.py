@@ -478,6 +478,14 @@ def _gsd(root, project, ws, *args):
     raise GsdToolsError(f"gsd-tools {args[0]} exited {result.returncode}")
 
 
+# A plan-identity key: gsd-key:milestone-<scope><slug>, gsd-key:<scope><phase>-epic
+# or gsd-key:<scope><plan>-t<i> (todo keys never match). Groups: milestone,
+# kind (epic | t<i>), scope, rest.
+_GSD_KEY_RE = re.compile(
+    r"gsd-key:(?:(milestone-)|(?=.*-(epic|t[0-9]+)\Z))((?:proj-[^/]*/)?(?:ws-[^/]*/)?)(.*)", re.DOTALL
+)
+
+
 class Phase(NamedTuple):
     """A phase as gsd-core resolves it: directory, padded number (the artifact
     prefix), scope (project root, GSD_PROJECT, workstream), and that scope's
@@ -500,6 +508,39 @@ class Phase(NamedTuple):
         raw = default if isinstance(default, str) else json.dumps(default)
         value = _gsd(self.root, self.project, self.ws, "config-get", f"beads.{key}", "--default", raw)
         return value if default is None or isinstance(value, type(default)) else default
+
+    @property
+    def scope(self):
+        """Key prefix of this phase's scope: "" at the root (root keys predate
+        scopes and stay byte-identical), else proj-P/, ws-W/ or proj-P/ws-W/."""
+        return "".join(f"{kind}-{name}/".lower() for kind, name in (("proj", self.project), ("ws", self.ws)) if name)
+
+    def plan_key(self, plan_path):
+        """Key stem of a plan: its gsd-core canonical plan id, lower-cased,
+        prefixed `<phase>/` unless it starts with the padded phase (nested
+        plans/ ids do not)."""
+        key = _canonical_plan_id(_plan_id(plan_path.relative_to(self.dir).as_posix())).lower()
+        return key if key.startswith(self.padded.lower()) else f"{self.padded.lower()}/{key}"
+
+    def foreign(self, row, epic_id=None):
+        """Why bd `row` is not this phase's to write, else None. Each epic,
+        task or milestone gsd-key label on it (bd copies an epic's labels onto
+        its tasks) must carry this scope and, except a milestone key, this
+        phase; a task-keyed row must also sit under `epic_id` when given. An
+        unkeyed row (pre-key or user-filed) passes: stored ids stay
+        authoritative."""
+        for label in row.get("labels") or []:
+            m = _GSD_KEY_RE.fullmatch(label) if isinstance(label, str) else None
+            if m is None:
+                continue
+            milestone, kind, scope, rest = m.groups()
+            if scope != self.scope:
+                return f"key {label} is outside scope {self.scope or 'root'}"
+            if not milestone and not re.match(re.escape(self.padded.lower()) + "[-/]", rest):
+                return f"key {label} is outside phase {self.padded}"
+            if epic_id and kind not in (None, "epic") and row.get("parent", epic_id) != epic_id:
+                return f"task is not under epic {epic_id}"
+        return None
 
     def _listed(self, kind):
         """Phase-relative `plans` or `summaries` files gsd-core lists, superseded included."""
@@ -1364,6 +1405,41 @@ _PHASE_TOKEN_RE = re.compile(r"(?:[0-9]{2,}[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.
 _PLAN_TOKEN_RE = re.compile(r"(?:[0-9]{2}(?![0-9])[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE)
 
 
+def _canonical_plan_id(name):
+    """gsd-core extractCanonicalPlanId (src/core-utils.cts:418-437): the
+    `<phase>-<plan>` token pair of a plan file name or id, else the name
+    without its -PLAN.md/-SUMMARY.md/.md suffix."""
+    for suffix in (r"-PLAN\.md\Z", r"-SUMMARY\.md\Z", r"\.md\Z"):
+        name = re.sub(suffix, "", name, flags=re.IGNORECASE)
+    parts = [part for part in name.split("-") if part]
+    i = next((k for k, part in enumerate(parts) if _PHASE_TOKEN_RE.fullmatch(part)), None)
+    if i is not None and i + 1 < len(parts) and _PLAN_TOKEN_RE.fullmatch(parts[i + 1]):
+        return f"{parts[i]}-{parts[i + 1]}"
+    return name
+
+
+def resolve_dependency(phase, token):
+    """The live plan id a `depends_on` token names, by gsd-core's precedence
+    (resolveDependencyId, src/phase.cts:829-885): case-folded exact id, then
+    canonical id, then the numeric short form (last segment of the canonical
+    id). None when no plan matches. Raises ValueError when the deciding tier
+    matches more than one plan (gsd-core would pick one silently)."""
+    live = list(phase._index())
+    token = str(token).lower()
+
+    def short(plan_id):
+        head, _, tail = _canonical_plan_id(plan_id).rpartition("-")
+        return tail.lower() if head and re.fullmatch(r"[0-9]+", tail) else None
+
+    for form in (str.lower, lambda i: _canonical_plan_id(i).lower(), short):
+        hits = [i for i in live if form(i) == token]
+        if len(hits) > 1:
+            raise ValueError(f"depends_on {token!r} is ambiguous: {', '.join(hits)}")
+        if hits:
+            return hits[0]
+    return None
+
+
 def summary_candidates(plan_file):
     """Phase-relative SUMMARY.md names that pair with `plan_file`, mirroring
     gsd-core's summaryCandidates (src/core-utils.cts:476-500); a parity test
@@ -1376,11 +1452,7 @@ def summary_candidates(plan_file):
     if extended:
         found.append(f"{folder}{extended[1]}-{extended[2]}-SUMMARY.md")
     stem = re.sub(r"-PLAN\Z", "", base, flags=re.IGNORECASE)
-    canonical = re.sub(r"-SUMMARY\Z", "", stem, flags=re.IGNORECASE) if stem == base else stem
-    parts = [part for part in canonical.split("-") if part]
-    i = next((k for k, part in enumerate(parts) if _PHASE_TOKEN_RE.fullmatch(part)), None)
-    if i is not None and i + 1 < len(parts) and _PLAN_TOKEN_RE.fullmatch(parts[i + 1]):
-        canonical = f"{parts[i]}-{parts[i + 1]}"
+    canonical = _canonical_plan_id(base + ".md")
     if canonical != stem:
         found.append(f"{folder}{canonical}-SUMMARY.md")
     return found
@@ -1656,7 +1728,7 @@ def resolve_milestone_epic(phase):
             raise
         except RuntimeError as exc:
             raise EpicAuthorityError(str(exc)) from exc
-        if row is None:
+        if row is None or phase.foreign(row):
             continue
         candidate_title = row.get("title")
         if not isinstance(candidate_title, str) or not candidate_title.strip():
@@ -1696,7 +1768,7 @@ def resolve_milestone_epic(phase):
     # bd labels are comma-separated on create, so the slug keeps only
     # [a-z0-9.] runs: "Milestone v1.0: core mvp" -> milestone-v1.0-core-mvp.
     slug = "-".join(re.findall(r"[a-z0-9.]+", title.lower().removeprefix("milestone ")))
-    return ensure_issue(f"gsd-key:milestone-{slug}", argv, "epic")
+    return ensure_issue(f"gsd-key:milestone-{phase.scope}{slug}", argv, "epic")
 
 
 def _unwrap_bd_list(payload):
@@ -1761,8 +1833,9 @@ def _bd_show_row(result, expected_id):
     return payload[0]
 
 
-def _open_key_rows(key, kind, title):
-    """Non-closed `kind` rows labelled `key` and titled `title`, oldest first
+def _open_key_rows(key, kind, title, parent=None):
+    """Non-closed `kind` rows labelled `key`, titled `title` and under
+    `parent` (when given, so a task never adopts one under another epic), oldest first
     by (created_at, id). Filtering on issue_type is load-bearing: bd copies a
     parent's labels onto every child created with --parent, so an epic's key
     also labels each of its tasks. The title must match too: a task key
@@ -1779,6 +1852,7 @@ def _open_key_rows(key, kind, title):
             r for r in rows
             if isinstance(r, dict) and r.get("issue_type") == kind and r.get("title") == title
             and r.get("status") != "closed" and isinstance(r.get("id"), str)
+            and r.get("parent", parent) == parent  # a row without the field: older bd
         ),
         key=lambda r: (str(r.get("created_at", "")), r["id"]),
     )
@@ -1801,6 +1875,7 @@ def ensure_issue(key, create_args, kind):
     Never call append_state_blocker while holding the lock: it flocks the
     same lock file and would deadlock this process."""
     title = create_args[create_args.index("--title") + 1] if "--title" in create_args else create_args[2]
+    parent = create_args[create_args.index("--parent") + 1] if "--parent" in create_args else None
     # bd resolves its db by walking up from its cwd; the lock must cover the
     # same project, so derive it the same way rather than fall back to an
     # unrelated directory that would serialise nothing.
@@ -1809,14 +1884,14 @@ def ensure_issue(key, create_args, kind):
     except ValueError as exc:
         raise RuntimeError(f"no project to lock for bd create: {exc}") from exc
     with _project_lock(lock_root / ".planning"):
-        rows = _open_key_rows(key, kind, title)
+        rows = _open_key_rows(key, kind, title, parent)
         if rows:
             return rows[0]["id"]
         try:
             result = run_bd(create_args + ["-l", key])
         except subprocess.TimeoutExpired as exc:
             # bd may have written the row before the kill: look before failing.
-            rows = _open_key_rows(key, kind, title)
+            rows = _open_key_rows(key, kind, title, parent)
             if rows:
                 return rows[0]["id"]
             raise BdTransientError(f"bd create ({kind}) timed out and no {key} issue exists") from exc
@@ -1828,7 +1903,7 @@ def ensure_issue(key, create_args, kind):
             # sync (rc 1); a garbled task id fails open like any bd failure.
             error = EpicAuthorityError if kind == "epic" else RuntimeError
             raise error(f"bd create ({kind}) returned unsafe id: {issue_id!r}")
-        rows = _open_key_rows(key, kind, title)
+        rows = _open_key_rows(key, kind, title, parent)
         if issue_id not in {r["id"] for r in rows}:
             # The lookup cannot see what bd just wrote (a title bd stores
             # differently, an older bd's row shape). Raising would leave the
@@ -1847,9 +1922,20 @@ def ensure_issue(key, create_args, kind):
         return winner
 
 
-def _bd_show_identifies(result, expected_id):
-    """Return False on absence; require exact one-row JSON on success."""
-    return _bd_show_row(result, expected_id) is not None
+def _epic_row(phase, epic_id):
+    """bd's row for `epic_id`, None on confirmed absence. Raises
+    EpicAuthorityError when bd answers unusably or the epic belongs to
+    another scope or phase (Phase.foreign), BdTransientError when bd fails."""
+    try:
+        row = _bd_show_row(run_bd(["bd", "show", epic_id, "--json"]), epic_id)
+    except BdTransientError:
+        raise
+    except RuntimeError as exc:
+        raise EpicAuthorityError(str(exc)) from exc
+    foreign = row and phase.foreign(row)
+    if foreign:
+        raise EpicAuthorityError(f"epic {epic_id} is not this phase's: {foreign}")
+    return row
 
 
 def resolve_epic(frontmatter, phase, objective=""):
@@ -1857,14 +1943,7 @@ def resolve_epic(frontmatter, phase, objective=""):
     stale_epic_id = None
     epic_id = parse_beads_epic(frontmatter)
     if epic_id is not None:
-        check = run_bd(["bd", "show", epic_id, "--json"])
-        try:
-            identified = _bd_show_identifies(check, epic_id)
-        except BdTransientError:
-            raise
-        except RuntimeError as exc:
-            raise EpicAuthorityError(str(exc)) from exc
-        if identified:
+        if _epic_row(phase, epic_id) is not None:
             return epic_id, False, None
         stale_epic_id = epic_id
 
@@ -1878,14 +1957,7 @@ def resolve_epic(frontmatter, phase, objective=""):
     if shared_epic_id is not None:
         if not SAFE_BD_ID_RE.fullmatch(shared_epic_id):
             raise EpicAuthorityError(f"unsafe shared epic id: {shared_epic_id!r}")
-        check = run_bd(["bd", "show", shared_epic_id, "--json"])
-        try:
-            identified = _bd_show_identifies(check, shared_epic_id)
-        except BdTransientError:
-            raise
-        except RuntimeError as exc:
-            raise EpicAuthorityError(str(exc)) from exc
-        if identified:
+        if _epic_row(phase, shared_epic_id) is not None:
             return shared_epic_id, True, stale_epic_id
 
     title = get_phase_header(phase.roadmap_path, phase.padded)
@@ -1894,7 +1966,7 @@ def resolve_epic(frontmatter, phase, objective=""):
     if description:
         argv += ["-d", description]
     argv += ["-l", SYNC_LABEL, "--type", "epic", "--silent"]
-    epic_id = ensure_issue(f"gsd-key:{phase.padded}-epic".lower(), argv, "epic")
+    epic_id = ensure_issue(f"gsd-key:{phase.scope}{phase.padded}-epic".lower(), argv, "epic")
     return epic_id, True, stale_epic_id
 
 
@@ -1930,8 +2002,10 @@ def _bd_rows_by_id(ids):
     return {r["id"]: r for r in rows if isinstance(r, dict) and r.get("id") in ids}
 
 
-def resolve_issue(task, epic_id, ordinal_prefix, task_index):
+def resolve_issue(task, epic_id, ordinal_prefix, task_index, key_stem):
     """Return (issue_id, created, divergent) from exact stored authority.
+    `ordinal_prefix` titles the issue; `key_stem` (scope + Phase.plan_key)
+    keys it.
 
     GH#7: a stored `<beads-id>` that fails BEADS_ID_SHAPE_RE (e.g. a
     plan-author placeholder like "TBD") cannot be a value `bd create` ever
@@ -1953,7 +2027,7 @@ def resolve_issue(task, epic_id, ordinal_prefix, task_index):
     if task["acceptance_criteria"]:
         argv += ["--acceptance", task["acceptance_criteria"]]
     argv += ["-l", SYNC_LABEL, "--type", "task", "--parent", epic_id, "--silent"]
-    issue_id = ensure_issue(f"gsd-key:{ordinal_prefix}-t{task_index}".lower(), argv, "task")
+    issue_id = ensure_issue(f"gsd-key:{key_stem}-t{task_index}".lower(), argv, "task")
     return issue_id, True, False
 
 
@@ -2403,8 +2477,10 @@ def find_completed_task_ids(phase_dir, plan_id):
     return ids, skipped
 
 
-def filter_open_ids(ids):
-    """Return the subset of `ids` bd still reports as not-closed.
+def filter_open_ids(ids, phase, epic_id):
+    """Return the subset of `ids` bd still reports as not-closed and that
+    `phase` owns (Phase.foreign with `epic_id`); each refused id prints one
+    line for manual repair.
 
     One `bd list --id ... --status ...` query for the whole batch (never one
     `bd show` per id) is the "explicit status filter" idempotency check: an
@@ -2434,7 +2510,14 @@ def filter_open_ids(ids):
         raise BdTransientError(f"bd list status query failed: {result.stderr.strip()}")
     # Review finding: every sibling row-reader in this file uses
     # .get("id", "") for a malformed/missing key, never bare indexing.
-    open_ids = {r.get("id", "") for r in rows}
+    open_ids = set()
+    for row in rows:
+        reason = phase.foreign(row, epic_id)
+        if reason:
+            print(f"refused: {_sanitize_notice_value(row.get('id', ''))} is not this phase's issue "
+                  f"({_sanitize_notice_value(reason, 200)}) -- repair the binding by hand")
+        else:
+            open_ids.add(row.get("id", ""))
     return [i for i in ids if i in open_ids]
 
 
@@ -2448,6 +2531,7 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
     skipped_total = 0
     plan_counts = []
     try:
+        epic_id = resolve_phase_epic(phase_dir)
         for plan_id in plan_ids:
             ids, skipped = find_completed_task_ids(phase_dir, plan_id)
             all_ids.extend(ids)
@@ -2465,7 +2549,7 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
     # somehow named twice across the wave's plans.
     unique_ids = list(dict.fromkeys(all_ids))
     try:
-        to_close = filter_open_ids(unique_ids)
+        to_close = filter_open_ids(unique_ids, phase, epic_id)
     except BdTransientError:
         _skip_bd_unavailable(phase.state_path, "beads-status close-wave")
         return 0
@@ -2500,6 +2584,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     completed_ids = set()
     skipped_total = 0
     try:
+        epic_id = resolve_phase_epic(phase_dir)
         for plan_id in plan_ids:
             ids, skipped = find_completed_task_ids(phase_dir, plan_id)
             completed_ids.update(ids)
@@ -2514,7 +2599,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
 
     completed_ids = sorted(completed_ids)
     try:
-        to_close = filter_open_ids(completed_ids)
+        to_close = filter_open_ids(completed_ids, phase, epic_id)
     except BdTransientError:
         _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
@@ -2535,7 +2620,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     marked_ids, rejected = _resolve_marked_issue_ids(phase_dir)
     marked_ids -= set(completed_ids)
     try:
-        marked_to_close = filter_open_ids(sorted(marked_ids))
+        marked_to_close = filter_open_ids(sorted(marked_ids), phase, epic_id)
     except BdTransientError:
         _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
@@ -2730,6 +2815,11 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
                 f"{sibling_path.name}: {authority_error}",
             )
 
+    try:
+        prereq_plan_ids = [resolve_dependency(phase, token) for token in parse_depends_on(frontmatter)]
+    except ValueError as exc:
+        return _fail_preflight(phase.state_path, f"create-issues: {plan_path.name}: {exc}")
+
     if stored_epic_id is None and read_epic_per(phase) == "milestone":
         authority_error = _milestone_authority_error(phase)
         if authority_error:
@@ -2766,6 +2856,14 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
             if not SAFE_BD_ID_RE.fullmatch(issue_id):
                 raise RuntimeError(f"unsafe stored beads-id: {issue_id!r}")
         known_rows = _bd_rows_by_id(stored.values())
+        # O2: a binding to another scope's or phase's issue (written before
+        # scoped keys) is never written through; a human repairs it.
+        foreign = [f"{i}: {r}" for i, row in known_rows.items() if (r := phase.foreign(row))]
+        if foreign:
+            return _fail_preflight(phase.state_path, (
+                f"create-issues: {plan_path.name} is bound to issues outside its scope or phase "
+                f"({_sanitize_notice_value('; '.join(foreign), 400)}) -- nothing written; repair the binding by hand"
+            ))
         for i, issue_id in stored.items():
             verified_tasks[i] = (issue_id, False, issue_id not in known_rows)
 
@@ -2820,7 +2918,7 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
                 issue_id, created, divergent = verified_tasks[i]
             else:
                 issue_id, created, divergent = resolve_issue(
-                    task, epic_id, ordinal_prefix, i
+                    task, epic_id, ordinal_prefix, i, phase.scope + phase.plan_key(plan_path)
                 )
                 # ensure_issue adopts by key+title; a duplicate task name at a
                 # shifted ordinal can match an issue another task here owns.
@@ -2938,6 +3036,8 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
             print(f"create-issues: orphan sweep skipped, a plan failed to parse: {exc}", file=sys.stderr)
             children = []
             current_ids = set()
+        # Another scope's or phase's child is never this sync's orphan.
+        children = [c for c in children if isinstance(c, dict) and not phase.foreign(c, epic_id)]
         for orphan_id in find_orphans(children, current_ids):
             close_result = run_bd(
                 ["bd", "close", orphan_id, "--reason", "no longer maps to a plan task"]
@@ -2950,11 +3050,11 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
                 print(f"create-issues: orphan close failed: {close_result.stderr.strip()}", file=sys.stderr)
 
     prereq_last_ids = []
-    for prereq_id in parse_depends_on(frontmatter):
-        last_id = resolve_prereq_last_task_id(phase, prereq_id)
+    for token, prereq_id in zip(parse_depends_on(frontmatter), prereq_plan_ids):
+        last_id = prereq_id and resolve_prereq_last_task_id(phase, prereq_id)
         if last_id is None:
             print(
-                f"prerequisite plan {_sanitize_notice_value(prereq_id)} not yet synced -- "
+                f"prerequisite plan {_sanitize_notice_value(token)} not yet synced -- "
                 "skipping cross-plan edge"
             )
         else:
@@ -3921,6 +4021,11 @@ def close_phase_epic(phase_dir_arg, ws=None):
         isinstance(x, str) and x.startswith("gsd-key:milestone-") for x in labels
     ):
         print(f"close-phase-epic: epic {epic_id} is a milestone epic -- left open")
+        return 0
+    foreign = phase.foreign(epic)
+    if foreign:
+        blocker(f"epic {epic_id} is not this phase's ({_sanitize_notice_value(foreign, 200)}) -- "
+                "left open; repair the binding by hand")
         return 0
 
     try:

@@ -4041,7 +4041,8 @@ class TestIdempotency(unittest.TestCase):
             return _completed(0, stdout=json.dumps(rows if limit == 0 else rows[:limit]))
 
         with mock.patch("subprocess.run", side_effect=_side_effect):
-            self.assertEqual(sync.filter_open_ids(ids), ids)
+            phase = sync.Phase(Path("/p/01-x"), "01", Path("/p"), None, None, None, None)
+            self.assertEqual(sync.filter_open_ids(ids, phase, None), ids)
 
     def test_unconfirmed_status_query_closes_nothing_and_prints_the_notice(self):
         # An unknown status must not be read as "all open": closing on a
@@ -4266,7 +4267,7 @@ class TestIdempotency(unittest.TestCase):
         unbound-create fallback."""
         with mock.patch("subprocess.run") as mock_run:
             with self.assertRaises(RuntimeError):
-                sync.resolve_issue({"beads_id": "; rm -rf /"}, "epic-1", "01-01", 1)
+                sync.resolve_issue({"beads_id": "; rm -rf /"}, "epic-1", "01-01", 1, "01-01")
         mock_run.assert_not_called()
 
     def test_stale_beads_epic_reports_divergence_instead_of_healing_silently(self):
