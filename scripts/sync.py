@@ -3186,9 +3186,12 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
         for dep in row.get("dependencies") or []
         if isinstance(dep, dict) and dep.get("type") == "blocks"
     }
-    apply_dependency_edges(
-        [e for e in derive_dependency_edges(task_ids, prereq_last_ids) if e not in present]
-    )
+    # gsd-beads-i7e7.77: an id bd confirmed absent (reported above) is no endpoint.
+    absent = {issue_id for _, issue_id in divergences}
+    apply_dependency_edges([
+        e for e in derive_dependency_edges(task_ids, prereq_last_ids)
+        if e not in present and absent.isdisjoint(e)
+    ])
 
     print(f"Synced {created_count} issue(s) -> epic {epic_id}")
     return 0

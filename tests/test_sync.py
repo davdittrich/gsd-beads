@@ -10368,6 +10368,27 @@ class TestBatchedSyncCalls(unittest.TestCase):
             [["bd", "dep", "add", "tracer-f5x.2", "--depends-on", "tracer-f5x.1"]],
         )
 
+    def test_no_edge_names_a_bound_id_absent_from_bd(self):
+        """gsd-beads-i7e7.77: a stale stored id is kept and reported (D-07),
+        never an edge endpoint."""
+        plan = (FIXTURES_DIR / "plan-synced.md").read_text(encoding="utf-8")
+        base = self._bd()
+
+        def _se(argv, **kw):
+            if argv[:3] == ["bd", "list", "--id"]:
+                return _completed(0, stdout='[{"id": "tracer-f5x.2"}]')
+            return base(argv, **kw)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_copy = _write_plan_workspace(Path(tmp), plan)
+            out = io.StringIO()
+            with mock.patch("subprocess.run", side_effect=_se) as mock_run, contextlib.redirect_stdout(out):
+                rc = sync.create_issues(str(plan_copy))
+            self.assertIn("<beads-id>tracer-f5x.1</beads-id>", plan_copy.read_text(encoding="utf-8"))
+        self.assertEqual(rc, 0)
+        self.assertIn("beads-id tracer-f5x.1 not found in bd", out.getvalue())
+        self.assertEqual([c.args[0] for c in mock_run.call_args_list if c.args[0][:3] == ["bd", "dep", "add"]], [])
+
     def test_edge_to_a_prereq_synced_later_is_added_on_a_later_run(self):
         plan = (FIXTURES_DIR / "plan-synced.md").read_text(encoding="utf-8")
         plan = plan.replace("depends_on: []", 'depends_on: ["01-00"]', 1)
