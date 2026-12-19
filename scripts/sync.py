@@ -697,14 +697,6 @@ def _verb_phase(arg, label, ws=None):
     return None
 
 
-def _phase_state(phase_dir):
-    """STATE.md of phase_dir's gsd-core scope, None when absent or unresolved."""
-    try:
-        return resolve_phase(phase_dir).state_path
-    except (ValueError, OSError, RuntimeError):
-        return None
-
-
 def _skip_bd_unavailable(state_path, label):
     """B6/D-08: the shared bd-unavailable fail-open tail -- print NOTICE and
     record one blocker naming `label` in `state_path` (None: notice only)."""
@@ -1515,27 +1507,27 @@ def summary_candidates(plan_file):
     return found
 
 
-def _scope_phases(phase_dir):
-    """Every phase gsd-core resolves among phase_dir's sibling directories
-    (its scope's phases/), phase_dir included; other directories are skipped."""
-    for other in sorted(p for p in Path(phase_dir).resolve().parent.iterdir() if p.is_dir()):
+def _scope_phases(phase):
+    """Every phase gsd-core resolves among `phase`'s sibling directories (its
+    scope's phases/), `phase` itself included; other directories are skipped."""
+    for other in sorted(p for p in phase.dir.parent.iterdir() if p.is_dir()):
         try:
-            yield resolve_phase(other)
+            yield phase if other == phase.dir else resolve_phase(other)
         except (ValueError, OSError, RuntimeError):
             continue
 
 
-def collect_all_task_files(phase_dir):
+def collect_all_task_files(phase):
     """Return {beads_id: [file paths]} for every task carrying a <beads-id>,
-    across every plan of every phase in phase_dir's scope (beads-recall
+    across every plan of every phase in `phase`'s scope (beads-recall
     technique 1's reverse-lookup index, built once per beads-recall run).
 
     T-02-02: every scanned path comes from gsd-core's plan lists, never from
     a raw path component in artifact text.
     """
     index = {}
-    for phase in _scope_phases(phase_dir):
-        for plan_path in phase.plans().values():
+    for other in _scope_phases(phase):
+        for plan_path in other.plans().values():
             try:
                 _, _, tasks = parse_plan(plan_path)
             except (OSError, UnicodeDecodeError):
@@ -1766,7 +1758,7 @@ def resolve_milestone_epic(phase):
     legacy_title = f"Milestone {milestone_token}: {legacy_name_m.group(1) if legacy_name_m else ''}"
 
     candidate_ids = []
-    for other in _scope_phases(phase.dir):
+    for other in _scope_phases(phase):
         for plan_path in other.plans().values():
             try:
                 _, plan_frontmatter, _ = parse_plan(plan_path)
@@ -2010,7 +2002,7 @@ def resolve_epic(frontmatter, phase, objective=""):
             raise EpicAuthorityError(f"unsafe milestone epic id: {epic_id!r}")
         return epic_id, True, stale_epic_id
 
-    shared_epic_id = resolve_phase_epic(phase.dir)
+    shared_epic_id = resolve_phase_epic(phase)
     if shared_epic_id is not None:
         if not SAFE_BD_ID_RE.fullmatch(shared_epic_id):
             raise EpicAuthorityError(f"unsafe shared epic id: {shared_epic_id!r}")
@@ -2110,8 +2102,8 @@ def find_orphans(children, current_ids):
     ]
 
 
-def collect_epic_task_ids(phase_dir, epic_id):
-    """Return the union of every <beads-id> across every plan in phase_dir
+def collect_epic_task_ids(phase, epic_id):
+    """Return the union of every <beads-id> across every plan of `phase`
     whose beads_epic frontmatter matches epic_id exactly (gsd-beads-bgb).
 
     The orphan sweep's current_ids must span every plan sharing an epic,
@@ -2119,7 +2111,7 @@ def collect_epic_task_ids(phase_dir, epic_id):
     already-synced issue looks orphaned and gets closed on this sync.
     """
     ids = set()
-    for plan_path in resolve_phase(phase_dir).plans().values():
+    for plan_path in phase.plans().values():
         try:
             _, frontmatter, tasks = parse_plan(plan_path)
         except (OSError, UnicodeDecodeError) as exc:
@@ -2135,27 +2127,27 @@ def collect_epic_task_ids(phase_dir, epic_id):
     return ids
 
 
-def _milestone_scoped(phase_dir):
-    """True when phase_dir's scope runs beads.epic_per=milestone, i.e. its
+def _milestone_scoped(phase):
+    """True when `phase`'s scope runs beads.epic_per=milestone, i.e. its
     epic is shared with every other phase of the milestone (gsd-beads-cjbc.9)."""
     try:
-        return read_epic_per(resolve_phase(phase_dir)) == "milestone"
+        return read_epic_per(phase) == "milestone"
     except (ValueError, OSError, RuntimeError):
         return False
 
 
-def collect_scope_task_ids(phase_dir, epic_id):
+def collect_scope_task_ids(phase, epic_id):
     """Every <beads-id> that legitimately lives under epic_id. Per-phase
     epics: this phase's plans (collect_epic_task_ids). Milestone epic: the
-    union over every phase dir beside phase_dir, because the epic's children
+    union over every phase beside `phase`, because the epic's children
     span phases and a sibling phase's issue is not an orphan. A plan that
     does not parse raises PlanParseError -- its ids are unknown, so the
     caller must not treat any child as orphaned."""
-    if not _milestone_scoped(phase_dir):
-        return collect_epic_task_ids(phase_dir, epic_id)
+    if not _milestone_scoped(phase):
+        return collect_epic_task_ids(phase, epic_id)
     ids = set()
-    for other in _scope_phases(phase_dir):
-        ids |= collect_epic_task_ids(other.dir, epic_id)
+    for other in _scope_phases(phase):
+        ids |= collect_epic_task_ids(other, epic_id)
     return ids
 
 
@@ -2332,10 +2324,10 @@ def strip_task_bodies(text, stripped_ids):
     return text
 
 
-def _resolve_completed_task_ids(phase_dir):
-    """Return the union of every <beads-id> across every plan in phase_dir
+def _resolve_completed_task_ids(phase):
+    """Return the union of every <beads-id> across every plan of `phase`
     whose SUMMARY.md exists (B9/D-04): the completed-task-id side of the
-    divergence comparison. An empty phase_dir (no plans) returns an empty
+    divergence comparison. A phase with no plans returns an empty
     set.
 
     CodeRabbit/gh-17: a malformed completed plan's PlanParseError is caught
@@ -2345,17 +2337,17 @@ def _resolve_completed_task_ids(phase_dir):
     (_task_authority_error, a ValueError distinct from PlanParseError) still
     raises -- that invariant is unrelated to gh-17 and is left unchanged."""
     completed_ids = set()
-    for plan_id, plan_path in resolve_phase(phase_dir).plans().items():
-        with _degrade_on_parse_error(phase_dir, plan_path):
-            ids, _skipped = find_completed_task_ids(phase_dir, plan_id)
+    for plan_id, plan_path in phase.plans().items():
+        with _degrade_on_parse_error(phase, plan_path):
+            ids, _skipped = find_completed_task_ids(phase, plan_id)
             completed_ids.update(ids)
     return completed_ids
 
 
-def _resolve_marked_issue_ids(phase_dir):
+def _resolve_marked_issue_ids(phase):
     """Return (set_of_ids, rejected_count): the union of every id named in a
     `resolves_issues:` frontmatter key across every completed plan's
-    SUMMARY.md in phase_dir (260820-j6g, bd gsd-beads-72u) -- the sibling
+    SUMMARY.md of `phase` (260820-j6g, bd gsd-beads-72u) -- the sibling
     candidate-set source to _resolve_completed_task_ids's <beads-id> union,
     for a standalone problem-report issue that carries no <beads-id>
     anywhere.
@@ -2376,7 +2368,6 @@ def _resolve_marked_issue_ids(phase_dir):
     """
     ids = set()
     rejected = 0
-    phase = resolve_phase(phase_dir)
     for plan_id in phase.plans():
         summary_path = phase.summary(plan_id)
         if summary_path is None:
@@ -2481,7 +2472,7 @@ def _read_summary_status(summary_path):
     return status_match.group(1) if status_match else None
 
 
-def find_completed_task_ids(phase_dir, plan_id):
+def find_completed_task_ids(phase, plan_id):
     """Return (task_ids, skipped_count) for one plan in a wave.
 
     Completion is plan-granular: a plan whose SUMMARY.md exists has finished
@@ -2497,7 +2488,6 @@ def find_completed_task_ids(phase_dir, plan_id):
     yet contributes nothing. Within a complete plan, a task with no <beads-id> (never synced, e.g. a checkpoint task)
     is counted skipped rather than raised.
     """
-    phase = resolve_phase(phase_dir)
     plan_path, summary_path = phase.plans().get(plan_id), phase.summary(plan_id)
     if summary_path is None:
         return [], 0
@@ -2582,15 +2572,14 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
     phase = _verb_phase(phase_dir_arg, "close-wave", ws)
     if phase is None:
         return 0
-    phase_dir = phase.dir
 
     all_ids = []
     skipped_total = 0
     plan_counts = []
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
         for plan_id in plan_ids:
-            ids, skipped = find_completed_task_ids(phase_dir, plan_id)
+            ids, skipped = find_completed_task_ids(phase, plan_id)
             all_ids.extend(ids)
             skipped_total += skipped
             plan_counts.append((plan_id, len(ids)))
@@ -2641,9 +2630,9 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     completed_ids = set()
     skipped_total = 0
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
         for plan_id in plan_ids:
-            ids, skipped = find_completed_task_ids(phase_dir, plan_id)
+            ids, skipped = find_completed_task_ids(phase, plan_id)
             completed_ids.update(ids)
             skipped_total += skipped
     except (OSError, UnicodeDecodeError, ValueError) as exc:
@@ -2674,7 +2663,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     # `--reason` (which is per-call) keeps the two closure paths
     # distinguishable in bd's audit trail. `.beads/` is untracked, so that
     # trail is the only forensic handle on a wrong close.
-    marked_ids, rejected = _resolve_marked_issue_ids(phase_dir)
+    marked_ids, rejected = _resolve_marked_issue_ids(phase)
     marked_ids -= set(completed_ids)
     try:
         marked_to_close = filter_open_ids(sorted(marked_ids), phase, epic_id)
@@ -2714,7 +2703,7 @@ def _plan_authority_error(plan_path):
 
 def _milestone_authority_error(phase):
     """Return the first invalid plan authority scanned by milestone epic lookup."""
-    for other in _scope_phases(phase.dir):
+    for other in _scope_phases(phase):
         for plan_path in other.plans().values():
             authority_error = _plan_authority_error(plan_path)
             if authority_error:
@@ -3086,7 +3075,7 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
             children = []
         try:
             current_ids = {tid for tid in task_ids if tid} | collect_scope_task_ids(
-                phase.dir, epic_id
+                phase, epic_id
             )
         except PlanParseError as exc:
             # A plan whose ids are unknown makes its issues look orphaned.
@@ -3429,7 +3418,7 @@ def beads_recall(phase_dir_arg, ws=None):
         phase_mentions = []
     folded_phase_mentions = [token.casefold() for token in phase_mentions]
     try:
-        files_index = collect_all_task_files(phase_dir)
+        files_index = collect_all_task_files(phase)
     except (OSError, ValueError) as exc:  # PlanParseError is a ValueError
         reason = f"a plan could not be read for the file index: {exc}"
         _write_beads_recall_failure(phase, reason)
@@ -3470,17 +3459,17 @@ def beads_recall(phase_dir_arg, ws=None):
     return 0
 
 
-def resolve_phase_epic(phase_dir):
+def resolve_phase_epic(phase):
     """Return the `beads_epic` frontmatter value carried by the first
-    `NN-NN-PLAN.md` discovered in phase_dir that has one, or None when no
+    plan of `phase` that has one, or None when no
     plan in this phase has ever synced (D-05: every plan in a phase shares
     the same epic, so the first match is sufficient). Raises EpicAuthorityError
     for an unsafe id -- returning None would read as "never synced" and make
     a caller create a duplicate epic or delete the BEADS.md gate artifact
     without saying why."""
-    for plan_path in resolve_phase(phase_dir).plans().values():
+    for plan_path in phase.plans().values():
         try:
-            with _degrade_on_parse_error(phase_dir, plan_path):
+            with _degrade_on_parse_error(phase, plan_path):
                 _, frontmatter, _ = parse_plan(plan_path)
                 epic_id = parse_beads_epic(frontmatter)
                 if epic_id is not None:
@@ -3512,15 +3501,15 @@ def _checked_bd_list_rows(result):
     return payload if isinstance(payload, list) else None
 
 
-def _resolve_task_ordinal_map(phase_dir, degraded=None):
-    """Return {beads_id: ordinal_prefix} across every plan in phase_dir, so
+def _resolve_task_ordinal_map(phase, degraded=None):
+    """Return {beads_id: ordinal_prefix} across every plan of `phase`, so
     each BEADS.md row can name the plan task that owns its issue. A plan that
     could not be read or parsed is skipped; its name is appended to
     `degraded` (when given) so a caller can tell the map is incomplete."""
     mapping = {}
-    for ordinal, plan_path in resolve_phase(phase_dir).plans().items():
+    for ordinal, plan_path in phase.plans().items():
         try:
-            with _degrade_on_parse_error(phase_dir, plan_path):
+            with _degrade_on_parse_error(phase, plan_path):
                 _, _, tasks = parse_plan(plan_path)
                 for task in tasks:
                     if task["beads_id"]:
@@ -3533,7 +3522,7 @@ def _resolve_task_ordinal_map(phase_dir, degraded=None):
     return mapping
 
 
-def _note_plan_parse_error(phase_dir, plan_path, exc):
+def _note_plan_parse_error(phase, plan_path, exc):
     """Best-effort STATE.md note for a PlanParseError hit outside create_issues
     (gh-17) -- swallows both a failed phase resolution and a failed
     STATE.md write (gh-17 F-04): this runs inside an already-degrading read
@@ -3544,13 +3533,13 @@ def _note_plan_parse_error(phase_dir, plan_path, exc):
     anywhere the plan actually failed to parse."""
     message = f"plan parse failed in {plan_path.name}: {exc}"
     try:
-        append_state_blocker(_phase_state(phase_dir), message)
+        append_state_blocker(phase.state_path, message)
     except OSError as write_exc:
         print(f"{message} (STATE.md note failed: {write_exc})", file=sys.stderr)
 
 
 @contextlib.contextmanager
-def _degrade_on_parse_error(phase_dir, plan_path):
+def _degrade_on_parse_error(phase, plan_path):
     """Suppress a PlanParseError for one plan, noting it via
     `_note_plan_parse_error` (gh-17) -- the shared body every per-plan
     PlanParseError degrade site below used to duplicate inline. Any other
@@ -3559,7 +3548,7 @@ def _degrade_on_parse_error(phase_dir, plan_path):
     try:
         yield
     except PlanParseError as exc:
-        _note_plan_parse_error(phase_dir, plan_path, exc)
+        _note_plan_parse_error(phase, plan_path, exc)
 
 
 def _recalled_ids(phase):
@@ -3627,7 +3616,6 @@ def reconcile_report(phase_dir_arg, ws=None):
     phase = _verb_phase(phase_dir_arg, "reconcile-report", ws)
     if phase is None:
         return 0
-    phase_dir = phase.dir
     if not bd_available():
         _skip_bd_unavailable(phase.state_path, "reconcile")
         return 0
@@ -3636,23 +3624,23 @@ def reconcile_report(phase_dir_arg, ws=None):
     notes = []
     children_note = "epic children unavailable: plan or epic listing failed"
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
         degraded = []
-        ordinal_map = _resolve_task_ordinal_map(phase_dir, degraded)
+        ordinal_map = _resolve_task_ordinal_map(phase, degraded)
         if degraded:
             # The parse error already noted its own STATE.md blocker.
             notes.append(children_note)
         elif epic_id:
             known = set(ordinal_map)
-            if _milestone_scoped(phase_dir):
-                known |= collect_scope_task_ids(phase_dir, epic_id)
+            if _milestone_scoped(phase):
+                known |= collect_scope_task_ids(phase, epic_id)
             rows = _checked_bd_list_rows(run_bd(_beads_md_argv(epic_id)))
             if rows is None or not all(isinstance(r, dict) for r in rows):
                 raise ValueError("bd list --parent failed")
             children = [r for r in rows if _safe_row_id(r) not in (None, *known)]
     except (ValueError, PlanParseError, EpicAuthorityError, *_BD_CALL_ERRORS, subprocess.SubprocessError) as exc:
         _phase_blocker(
-            phase_dir, f"reconcile skipped epic children: {exc}", file=sys.stderr
+            phase, f"reconcile skipped epic children: {exc}", file=sys.stderr
         )
         notes.append(children_note)
     recalled_ids = _recalled_ids(phase)
@@ -3669,7 +3657,7 @@ def reconcile_report(phase_dir_arg, ws=None):
             recalled = [r for r in rows if _safe_row_id(r) is not None]
         except (ValueError, *_BD_CALL_ERRORS, subprocess.SubprocessError) as exc:
             _phase_blocker(
-                phase_dir, f"reconcile recall lookup skipped: {exc}", file=sys.stderr
+                phase, f"reconcile recall lookup skipped: {exc}", file=sys.stderr
             )
             notes.append("recall unavailable: bd lookup of recalled ids failed")
     seen = {epic_id} if epic_id else set()
@@ -3753,14 +3741,14 @@ def _is_generated_beads_md(path):
     return bool(fm) and re.search(r"^generated_from:", fm.group(1), re.MULTILINE) is not None
 
 
-def _count_beads(phase_dir, epic_id, rows):
+def _count_beads(phase, epic_id, rows):
     """BEADS.md's counts from the epic's `bd list` rows: (counts, None), or
     (None, why) when they cannot be known. Writes only through the per-plan
     parse-error note, so a caller that pre-parses every plan writes nothing."""
     degraded_plans = []
-    ordinal_map = _resolve_task_ordinal_map(phase_dir, degraded_plans)
+    ordinal_map = _resolve_task_ordinal_map(phase, degraded_plans)
     unmapped_open = 0
-    if _milestone_scoped(phase_dir):
+    if _milestone_scoped(phase):
         problem = None
         if degraded_plans:
             # The ordinal map filters the shared epic's rows: a plan that
@@ -3768,7 +3756,7 @@ def _count_beads(phase_dir, epic_id, rows):
             problem = "degraded plan(s) " + ", ".join(degraded_plans)
         else:
             try:
-                known_ids = collect_scope_task_ids(phase_dir, epic_id) | ordinal_map.keys()
+                known_ids = collect_scope_task_ids(phase, epic_id) | ordinal_map.keys()
             except (PlanParseError, OSError) as exc:
                 # A sibling phase's issues cannot be told apart from stray ones.
                 problem = f"sibling plan unreadable ({exc})"
@@ -3787,9 +3775,9 @@ def _count_beads(phase_dir, epic_id, rows):
     # priority/type filter; plus any unmapped milestone follow-up.
     blocking_open = open_count + unmapped_open
 
-    completed_ids = _resolve_completed_task_ids(phase_dir)
+    completed_ids = _resolve_completed_task_ids(phase)
     diverged_count, task_status_by_id = _compute_diverged(
-        rows, ordinal_map, completed_ids, resolve_phase(phase_dir).superseded()
+        rows, ordinal_map, completed_ids, phase.superseded()
     )
     if degraded_plans:
         # A plan that failed to parse hides its issues from ordinal_map, and
@@ -3860,7 +3848,7 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
         append_state_blocker(phase.state_path, message)
 
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
     except EpicAuthorityError as exc:
         # Fail closed: a stale BEADS.md must not satisfy the ship gate.
         out_path.unlink(missing_ok=True)
@@ -3917,7 +3905,7 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
         )
         return 1
 
-    counts, problem = _count_beads(phase_dir, epic_id, rows)
+    counts, problem = _count_beads(phase, epic_id, rows)
     if counts is None:
         write_unknown(argv)
         print(f"BEADS.md: {problem} -- counts unknown, ship gate will block", file=sys.stderr)
@@ -4004,7 +3992,7 @@ def close_phase_epic(phase_dir_arg, ws=None):
     phase_dir = phase.dir
 
     def blocker(msg, stdout_msg=None):
-        _phase_blocker(phase_dir, msg, f"close-phase-epic: {stdout_msg or msg}")
+        _phase_blocker(phase, msg, f"close-phase-epic: {stdout_msg or msg}")
 
     try:
         epic_per = read_epic_per(phase)
@@ -4045,7 +4033,7 @@ def close_phase_epic(phase_dir_arg, ws=None):
         print(f"close-phase-epic: {reason} -- epic left open")
         return 0
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
     except EpicAuthorityError as exc:
         # The message can carry plan-supplied text: stdout gets a fixed line.
         print(f"close-phase-epic: epic identity authority failed: {exc}", file=sys.stderr)
@@ -4120,11 +4108,11 @@ def close_phase_epic(phase_dir_arg, ws=None):
     return 0
 
 
-def _phase_blocker(phase_dir, message, shown=None, file=None):
+def _phase_blocker(phase, message, shown=None, file=None):
     """Print `shown or message` (stdout unless `file`) and record `message` as a
-    blocker in the STATE.md of phase_dir's gsd-core scope (none: print only)."""
+    blocker in `phase`'s STATE.md (none: print only)."""
     print(shown or message, file=file or sys.stdout)
-    append_state_blocker(_phase_state(phase_dir), message)
+    append_state_blocker(phase.state_path, message)
 
 
 def render_status_mapping(phase_dir_arg, ws=None):
@@ -4146,10 +4134,8 @@ def render_status_mapping(phase_dir_arg, ws=None):
         _skip_bd_unavailable(phase.state_path, "beads-status on-demand")
         return 0
 
-    phase_dir = phase.dir
-
     try:
-        epic_id = resolve_phase_epic(phase_dir)
+        epic_id = resolve_phase_epic(phase)
     except EpicAuthorityError as exc:
         print(f"beads-status: epic identity authority failed: {exc}", file=sys.stderr)
         return 1
@@ -4162,16 +4148,16 @@ def render_status_mapping(phase_dir_arg, ws=None):
         print("beads-status: bd list failed -- mapping unavailable", file=sys.stderr)
         return 1
 
-    ordinal_map = _resolve_task_ordinal_map(phase_dir)
-    completed_ids = _resolve_completed_task_ids(phase_dir)
+    ordinal_map = _resolve_task_ordinal_map(phase)
+    completed_ids = _resolve_completed_task_ids(phase)
     _diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids, phase.superseded())
     table_rows = rows
-    if _milestone_scoped(phase_dir):
+    if _milestone_scoped(phase):
         table_rows = [r for r in rows if r.get("id") in ordinal_map]
     table = _render_beads_md_table(table_rows, ordinal_map, task_status_by_id)
 
     try:
-        current_ids = collect_scope_task_ids(phase_dir, epic_id)
+        current_ids = collect_scope_task_ids(phase, epic_id)
     except PlanParseError:
         # _resolve_task_ordinal_map above already noted the plan in STATE.md;
         # an orphan list built without that plan's ids would be wrong.
@@ -4180,9 +4166,9 @@ def render_status_mapping(phase_dir_arg, ws=None):
     bd_side_orphans = [(row, None) for row in rows if row.get("id") not in current_ids]
 
     task_side_orphans = []
-    for plan_path in resolve_phase(phase_dir).plans().values():
+    for plan_path in phase.plans().values():
         try:
-            with _degrade_on_parse_error(phase_dir, plan_path):
+            with _degrade_on_parse_error(phase, plan_path):
                 _, _, tasks = parse_plan(plan_path)
                 for task in tasks:
                     if not task["beads_id"]:
@@ -4258,14 +4244,14 @@ def render_wave_status_block(phase_dir_arg, plan_ids, ws=None):
     phase_dir = phase.dir
     beads_md_path = phase_dir / f"{phase.padded}-BEADS.md"
 
-    discovered = resolve_phase(phase_dir).plans()
+    discovered = phase.plans()
     wanted_ids = []
     for plan_id in plan_ids:
         plan_path = discovered.get(plan_id)
         if plan_path is None:
             continue
         try:
-            with _degrade_on_parse_error(phase_dir, plan_path):
+            with _degrade_on_parse_error(phase, plan_path):
                 _, _, tasks = parse_plan(plan_path)
                 for task in tasks:
                     if task["beads_id"]:
@@ -4386,7 +4372,7 @@ def ship_gate(phase_dir_arg, ws=None):
             )
             return 1
     try:
-        problem = _live_beads_problem(phase.dir)
+        problem = _live_beads_problem(phase)
     except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
         problem = str(exc)
     if problem:
@@ -4395,19 +4381,19 @@ def ship_gate(phase_dir_arg, ws=None):
     return 0
 
 
-def _live_beads_problem(phase_dir):
+def _live_beads_problem(phase):
     """None when live bd counts zero blocking and zero diverged for the phase,
     else why not. Read-only: no bd_available() (it may `bd init`), and every
     plan is parsed first, so the STATE.md parse-error note never fires."""
-    for plan_path in resolve_phase(phase_dir).plans().values():
+    for plan_path in phase.plans().values():
         parse_plan(plan_path)
-    epic_id = resolve_phase_epic(phase_dir)
+    epic_id = resolve_phase_epic(phase)
     if epic_id is None:
         return "no plan names an epic"
     rows = _checked_bd_list_rows(run_bd(_beads_md_argv(epic_id)))
     if rows is None:
         return "bd list failed"
-    counts, problem = _count_beads(phase_dir, epic_id, rows)
+    counts, problem = _count_beads(phase, epic_id, rows)
     if counts is None:
         return problem
     blocking_open, diverged = counts[5], counts[6]

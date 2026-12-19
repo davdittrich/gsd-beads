@@ -1945,18 +1945,18 @@ class TestPhaseProjectRoot(unittest.TestCase):
 
     def test_milestone_scoped_ignores_planted_config(self):
         _, phase_dir, _ = self._ws()
-        self.assertFalse(sync._milestone_scoped(phase_dir))
+        self.assertFalse(sync._milestone_scoped(sync.resolve_phase(phase_dir)))
 
     def test_collect_scope_task_ids_ignores_planted_config(self):
         _, phase_dir, _ = self._ws()
         with mock.patch.object(sync, "collect_epic_task_ids", return_value={"a"}) as per_phase:
-            self.assertEqual(sync.collect_scope_task_ids(phase_dir, "e"), {"a"})
+            self.assertEqual(sync.collect_scope_task_ids(sync.resolve_phase(phase_dir), "e"), {"a"})
         per_phase.assert_called_once()
 
     def test_skip_bd_unavailable_notes_the_real_state_md(self):
         root, phase_dir, _ = self._ws()
         with contextlib.redirect_stdout(io.StringIO()):
-            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
+            sync._skip_bd_unavailable(sync.resolve_phase(phase_dir).state_path, "label")
         self.assertIn("label skipped", (root / ".planning" / "STATE.md").read_text(encoding="utf-8"))
 
     def _probe(self, list_rc, where_rc, init_rc=1):
@@ -1977,7 +1977,7 @@ class TestPhaseProjectRoot(unittest.TestCase):
         self.assertFalse(self._probe(1, 1))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
+            sync._skip_bd_unavailable(sync.resolve_phase(phase_dir).state_path, "label")
         self.assertIn("bd init", out.getvalue())
         self.assertNotIn(sync.NOTICE, out.getvalue())
         self.assertIn("bd init", (root / ".planning" / "STATE.md").read_text(encoding="utf-8"))
@@ -2015,7 +2015,7 @@ class TestPhaseProjectRoot(unittest.TestCase):
         self.assertFalse(self._probe(1, 0))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
+            sync._skip_bd_unavailable(sync.resolve_phase(phase_dir).state_path, "label")
         self.assertIn(sync.NOTICE, out.getvalue())
 
     def test_main_pins_bd_to_the_real_root_for_phase_and_plan_args(self):
@@ -9620,7 +9620,7 @@ class TestArtifactWriteHardening(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = self._unsafe_epic_workspace(tmp)
             with self.assertRaises(sync.EpicAuthorityError):
-                sync.resolve_phase_epic(phase_dir)
+                sync.resolve_phase_epic(sync.resolve_phase(phase_dir))
 
     def test_regenerate_beads_md_unsafe_epic_runs_no_bd_list_and_drops_stale_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -11472,7 +11472,7 @@ class TestSummaryStatusAllowlist(unittest.TestCase):
             plan_a = (FIXTURES_DIR / "plan-wave-a.md").read_text(encoding="utf-8")
             phase_dir = _write_wave_workspace(Path(tmp), [("01-04", plan_a, True)])
             (phase_dir / "01-04-SUMMARY.md").write_text(summary_text, encoding="utf-8")
-            return sync.find_completed_task_ids(phase_dir, "01-04")
+            return sync.find_completed_task_ids(sync.resolve_phase(phase_dir), "01-04")
 
     def test_complete_variants_count_as_complete(self):
         for fm in ("status: complete", "status: Complete", 'status: "complete"',
@@ -11502,7 +11502,7 @@ class TestSummaryStatusAllowlist(unittest.TestCase):
             (phase_dir / "01-04-SUMMARY.md").write_text(
                 "---\nstatus: partial\nresolves_issues: [other-1]\n---\n", encoding="utf-8"
             )
-            ids, _ = sync._resolve_marked_issue_ids(phase_dir)
+            ids, _ = sync._resolve_marked_issue_ids(sync.resolve_phase(phase_dir))
             self.assertEqual(ids, set())
 
 
