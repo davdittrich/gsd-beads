@@ -40,12 +40,10 @@ the single source of truth for task state, so no duplicated task-state bookkeepi
 
 - `bd` >= 1.2.2 on `PATH` (check: `bd --version`). CI pins this version. An older `bd` prints one notice and is treated as unavailable; an unrecognised `bd --version` output is not.
 - Python 3 (standard library only)
-- gsd-core >= 1.11.0
+- gsd-core >= 1.25.0
 
-The floor is 1.11.0: gsd-core 1.10 `ship.md` silently drops the whole `ship:pre` gate, and
-`onError: halt` is honoured only from 1.11.0. The real reconciliation fixture and CI separately
-pin public gsd-core 1.12.0 as the current runtime identity; that current-runtime gate does not
-raise the declared floor.
+The floor is 1.25.0: it passes gate phase context as `GSD_GATE_PHASE_*` environment variables
+and rejects `${PHASE_NUMBER}`. An older gsd-core keeps the previously installed bundle.
 
 ## Install
 

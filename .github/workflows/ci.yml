@@ -19,7 +19,7 @@ env:
   # sha256 of beads_${BD_VERSION}_linux_amd64.tar.gz; bump together with BD_VERSION.
   BD_SHA256: 8140098a51d3b81d5548d1c5e6db1a2d9930e5d141efe2a4bff7d079c4d321e8
   # sha512 (npm dist.integrity) of the pinned gsd-core npm package; bump with .github/ci/gsd-core/ (regenerate the lockfile with `npm install --package-lock-only --ignore-scripts`).
-  GSD_CORE_INTEGRITY: sha512-fMjtqWQLJooD9HrkRLsfwmVmKwLN96Lea3TKTPhFl0CZ9ZFsv4Dr5f/vB0TxIgR1Hm2MgzkeMynS0MQy382N5A==
+  GSD_CORE_INTEGRITY: sha512-m6A+LTZXxw7YI2+p6dxG32o0g5Fnb+X50+xFf/HOiX1fCiLEMNrOIgMx8n9IanN0wIsRK3FpHEavXuCoFsRvwQ==
   # actionlint release asset sha256 (from the release's published checksums.txt).
   ACTIONLINT_VERSION: 1.7.12
   ACTIONLINT_SHA256: 8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8
@@ -34,8 +34,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: open-gsd/gsd-core
-          # Commit of tag v1.12.0 (tags are movable; a sha is not).
-          ref: ceed559fd437b037755249e6e36ee36d0d785852
+          # Commit of tag v1.25.0 (tags are movable; a sha is not).
+          ref: 5365a9354b15c454167748b730aa17e7079d4d76
           fetch-depth: 0
           path: .ci/gsd-core
 
@@ -43,11 +43,11 @@ jobs:
         run: |
           set -euo pipefail
           GSD_CI_CODEX_HOME="$RUNNER_TEMP/gsd-codex"
-          # @opengsd/gsd-core@1.12.0 and every dependency (claude-agent-sdk, ws, ...) come
+          # @opengsd/gsd-core@1.25.0 and every dependency (claude-agent-sdk, ws, ...) come
           # from the committed lockfile, which `npm ci` verifies entry by entry against its
           # sha512 integrity values; --ignore-scripts keeps lifecycle scripts out of the
           # install. The lockfile's top entry must still equal GSD_CORE_INTEGRITY.
-          # npm ci fails when package.json (exact pin 1.12.0) and the lockfile disagree.
+          # npm ci fails when package.json (exact pin 1.25.0) and the lockfile disagree.
           LOCK=.github/ci/gsd-core/package-lock.json
           test "$(jq -r '.packages["node_modules/@opengsd/gsd-core"].integrity' "$LOCK")" = "$GSD_CORE_INTEGRITY" \
             || { echo "gsd-core lockfile integrity differs from GSD_CORE_INTEGRITY" >&2; exit 1; }
@@ -57,7 +57,7 @@ jobs:
           node "$NPM_DIR/node_modules/@opengsd/gsd-core/bin/install.js" \
             --codex --global --config-dir "$GSD_CI_CODEX_HOME" --profile=full
           GSD_IDENTITY="$(node "$GSD_CI_CODEX_HOME/gsd-core/bin/gsd-tools.cjs" runtime-identity --raw)"
-          GSD_EXPECTED_IDENTITY='{"packageName":"@opengsd/gsd-core","version":"1.12.0"}'
+          GSD_EXPECTED_IDENTITY='{"packageName":"@opengsd/gsd-core","version":"1.25.0"}'
           test "$GSD_IDENTITY" = "$GSD_EXPECTED_IDENTITY"
           echo "CODEX_HOME=$GSD_CI_CODEX_HOME" >> "$GITHUB_ENV"
           echo "GSD_CORE_REPO=$GITHUB_WORKSPACE/.ci/gsd-core" >> "$GITHUB_ENV"

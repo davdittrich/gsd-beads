@@ -2388,10 +2388,10 @@ class TestTaskContentResolverManifest(unittest.TestCase):
         self.assertEqual(gates[0]["onError"], "halt")
         self.assertEqual(gates[0]["check"]["predicate"]["kind"], "command-exit-zero")
 
-    def test_engines_floor_is_the_first_release_that_honours_halt(self):
-        """cjbc.61: gsd-core 1.10 ship.md drops the whole ship:pre gate;
-        onError:halt is honoured from 1.11.0."""
-        self.assertEqual(self._manifest()["engines"]["gsd"], ">=1.11.0")
+    def test_engines_floor_is_the_first_release_with_gate_env(self):
+        """gh#40: gsd-core 1.25.0 passes gate phase context as GSD_GATE_PHASE_*
+        env and rejects ${PHASE_NUMBER}; no command serves both sides."""
+        self.assertEqual(self._manifest()["engines"]["gsd"], ">=1.25.0")
 
     def test_plugin_manifest_lists_only_the_beads_skill(self):
         """cjbc.67: Codex loads every plugin.json skills path. The four gsd-beads-*
@@ -7396,8 +7396,8 @@ class TestShipPreGenericDispatch(unittest.TestCase):
         "gsd-tools.cjs / node not found",
     )
     def test_manifest_ship_gate_command_passes_and_blocks_live(self):
-        """gh#37: the declared gate, run by gsd-core's evaluator, interpolates
-        ${PHASE_DIR} into the installed sync.py ship-gate verb."""
+        """gh#40: the declared gate, run by gsd-core's evaluator, hands the
+        host-resolved phase directory (here a workstream's) to sync.py ship-gate."""
         source_root = Path(__file__).resolve().parents[1]
         (predicate,) = [
             g["check"]["predicate"]
@@ -7411,7 +7411,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             shutil.copytree(
                 source_root / "scripts", installed / "scripts", ignore=shutil.ignore_patterns("__pycache__")
             )
-            phase_dir = Path(tmp) / ".planning" / "phases" / "03-enforcement"
+            phase_dir = Path(tmp) / ".planning" / "workstreams" / "w" / "phases" / "03-enforcement"
             phase_dir.mkdir(parents=True)
             outcomes = []
             for beads_md in (None, self._beads_md_text(blocking_open=0, diverged=0)):
@@ -7432,10 +7432,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stderr)
                 outcomes.append(json.loads(result.stdout)["block"])
         self.assertEqual(outcomes, [True, False])
-        # gsd-core pastes ${...} into sh source before parsing it, so a repo-chosen
-        # directory name must never travel that way; the phase number can't carry shell syntax.
-        self.assertNotIn("PHASE_DIR", predicate["command"])
-        self.assertIn("${PHASE_NUMBER}", predicate["command"])
+        self.assertIn('ship-gate "$GSD_GATE_PHASE_DIR"', predicate["command"])
 
     def test_ship_step_checks_legacy_phases_before_blocking(self):
         text = (Path(__file__).resolve().parents[1] / "skills/beads-status/SKILL.md").read_text(encoding="utf-8")

@@ -4352,8 +4352,8 @@ def ship_gate(phase_dir_arg):
     unreadable config, blocks: an epic-less phase that is not listed may be a
     failed plan:post sync, so absence is never taken as "never had beads"."""
     try:
-        # The manifest passes ${PHASE_NUMBER}, not ${PHASE_DIR}: gsd-core pastes
-        # placeholders into `sh -c` source, and a directory name is repo-chosen.
+        # The manifest passes the directory gsd-core resolved and confined to the
+        # project; it may be a workstream's, so it is not re-confined here.
         if Path(phase_dir_arg).is_absolute():
             phase_dir = Path(phase_dir_arg).resolve()
         else:

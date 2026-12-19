@@ -263,10 +263,10 @@ import sys
 
 manifest_path, readme_path = map(pathlib.Path, sys.argv[1:])
 manifest = json.loads(manifest_path.read_text())
-if manifest["engines"]["gsd"] != ">=1.11.0":
-    raise SystemExit("manifest does not require gsd-core >=1.11.0")
-if "gsd-core >= 1.11.0" not in readme_path.read_text():
-    raise SystemExit("README does not state gsd-core >= 1.11.0")
+if manifest["engines"]["gsd"] != ">=1.25.0":
+    raise SystemExit("manifest does not require gsd-core >=1.25.0")
+if "gsd-core >= 1.25.0" not in readme_path.read_text():
+    raise SystemExit("README does not state gsd-core >= 1.25.0")
 PY
 setup 0
 seed_selected "$SKILLS_ROOT"
@@ -1959,7 +1959,7 @@ teardown
 ### Case 24a: CI pins and proves the current public runtime before smoke ###
 CI_WORKFLOW="$REPO_ROOT/.github/workflows/ci.yml"
 $REAL_PYTHON - "$CI_WORKFLOW" <<'PY' \
-  || fail "case24a: CI does not provision, integrity-check and prove the pinned gsd-core 1.12.0 runtime before smoke"
+  || fail "case24a: CI does not provision, integrity-check and prove the pinned gsd-core 1.25.0 runtime before smoke"
 import json
 import pathlib
 import sys
@@ -1973,11 +1973,11 @@ text = "\n".join(
 # npm ci fails when package.json and the lockfile disagree, so the exact
 # pin here is what fixes the installed version.
 pin = json.loads((workflow.parents[1] / "ci/gsd-core/package.json").read_text(encoding="utf-8"))
-if pin.get("dependencies") != {"@opengsd/gsd-core": "1.12.0"}:
+if pin.get("dependencies") != {"@opengsd/gsd-core": "1.25.0"}:
     raise SystemExit(1)
 ordered = (
     "repository: open-gsd/gsd-core",
-    "ref: ceed559fd437b037755249e6e36ee36d0d785852",
+    "ref: 5365a9354b15c454167748b730aa17e7079d4d76",
     "fetch-depth: 0",
     "path: .ci/gsd-core",
     "\"$LOCK\")\" = \"$GSD_CORE_INTEGRITY\"",
@@ -1985,7 +1985,7 @@ ordered = (
     "--codex --global --config-dir",
     "runtime-identity --raw",
     '"packageName":"@opengsd/gsd-core"',
-    '"version":"1.12.0"',
+    '"version":"1.25.0"',
     "GSD_CORE_REPO=",
     "bash tests/test-capability-auto-install.sh",
 )
@@ -1993,9 +1993,9 @@ positions = tuple(text.find(token) for token in ordered)
 if -1 in positions or positions != tuple(sorted(positions)):
     raise SystemExit(1)
 PY
-pass "case24a: CI pins and proves gsd-core 1.12.0 before the smoke harness"
+pass "case24a: CI pins and proves gsd-core 1.25.0 before the smoke harness"
 
-### Case 24: immutable floor provenance plus real current two-capability proof ###
+### Case 24: real floor-release two-capability proof ###
 REAL_ROOT="$(mktemp -d /dev/shm/gsd-beads-210-real.XXXXXX)" \
   || fail "case24: could not allocate bounded /dev/shm scratch"
 SCRATCH="$REAL_ROOT"
@@ -2004,25 +2004,6 @@ mkdir -p "$REAL_TMP"
 
 [ -d "$GSD_CORE_REPO/.git" ] || fail "case24: gsd-core source repository is unavailable"
 [ -x "$ACTIVE_GSD_TOOLS" ] || fail "case24: active/current gsd-tools is unavailable"
-FLOOR_SHA="$(git -C "$GSD_CORE_REPO" rev-parse 'v1.11.0^{commit}' 2>/dev/null)" \
-  || fail "case24: official v1.11.0 tag is unavailable"
-[ "$FLOOR_SHA" = "182f60b4c170785d96f1deb87fea8b108e9b985f" ] \
-  || fail "case24: official v1.11.0 tag peeled to $FLOOR_SHA"
-FLOOR_PACKAGE_FILE="$REAL_ROOT/floor-package.json"
-git -C "$GSD_CORE_REPO" show "$FLOOR_SHA:package.json" > "$FLOOR_PACKAGE_FILE" 2>/dev/null \
-  || fail "case24: official v1.11.0 package metadata is unavailable"
-FLOOR_PACKAGE="$($REAL_PYTHON - "$FLOOR_PACKAGE_FILE" <<'PY'
-import json
-import pathlib
-import sys
-
-metadata = json.loads(pathlib.Path(sys.argv[1]).read_text())
-print(f"{metadata.get('name')}@{metadata.get('version')}")
-PY
-)" || fail "case24: official v1.11.0 package metadata is invalid"
-[ "$FLOOR_PACKAGE" = "@opengsd/gsd-core@1.11.0" ] \
-  || fail "case24: official floor package is $FLOOR_PACKAGE"
-
 ACTIVE_IDENTITY="$($ACTIVE_GSD_TOOLS runtime-identity --raw 2>/dev/null)" \
   || fail "case24: active/current runtime identity failed"
 ACTIVE_IDENTITY_KEY="$(printf '%s' "$ACTIVE_IDENTITY" | "$REAL_PYTHON" -c '
@@ -2030,7 +2011,7 @@ import json, sys
 identity = json.load(sys.stdin)
 print("{}@{}".format(identity.get("packageName"), identity.get("version")))
 ')" || fail "case24: active/current runtime identity was not JSON"
-[ "$ACTIVE_IDENTITY_KEY" = "@opengsd/gsd-core@1.12.0" ] \
+[ "$ACTIVE_IDENTITY_KEY" = "@opengsd/gsd-core@1.25.0" ] \
   || fail "case24: active/current runtime is $ACTIVE_IDENTITY_KEY"
 ACTIVE_PUBLIC_ROOT="$($ACTIVE_GSD_TOOLS query skills-root codex --raw 2>/dev/null)" \
   || fail "case24: active/current public skills-root query failed"
@@ -2049,6 +2030,7 @@ prepare_current_runtime() {
     || fail "case24: could not overlay the active/current compiled CLI"
   cp -f "$ACTIVE_CODEX_HOME/gsd-core/VERSION" "$_config_root/gsd-core/VERSION" \
     || fail "case24: could not copy the active/current version marker"
+  printf '%s\n' "$_config_root/commands/gsd" > "$_config_root/.gsd-source"
   printf '{}\n' > "$_project_root/.planning/config.json"
 }
 
@@ -2495,7 +2477,7 @@ EVIDENCE_ROOT="$ACTUAL_SKILLS_ROOT"
 rm -rf "$REAL_ROOT"
 [ ! -e "$REAL_ROOT" ] || fail "case24: bounded real scratch was not removed"
 SCRATCH=""
-pass "case24: floor=$FLOOR_SHA package=$FLOOR_PACKAGE current=$ACTIVE_IDENTITY_KEY public-root=$EVIDENCE_ROOT stale-a=repaired commands=$COMMAND_PREFIXES sibling=preserved oracle=matched no-skip scratch=clean"
+pass "case24: current=$ACTIVE_IDENTITY_KEY public-root=$EVIDENCE_ROOT stale-a=repaired commands=$COMMAND_PREFIXES sibling=preserved oracle=matched no-skip scratch=clean"
 
 echo "ALL PASS"
 exit 0
