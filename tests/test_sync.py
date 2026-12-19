@@ -7618,6 +7618,11 @@ class TestBeadsCloseSteps(unittest.TestCase):
         self.assertEqual(step["when"], "beads.enabled")
         self.assertGreater(close, self._steps("ship:pre", "beads-status")[0])
 
+    def test_verify_post_status_consumes_nothing(self):
+        # Neither beads-status nor sync.py reads UAT.md (gsd-beads-i7e7.55).
+        steps = [s for s in self.cap["steps"] if s["point"] == "verify:post"]
+        self.assertEqual([s["consumes"] for s in steps], [[]] * len(steps))
+
     def test_ship_pre_steps_consume_nothing(self):
         # gsd-core skips a step whose consumed artifact is absent; both ship:pre
         # steps regenerate BEADS.md themselves (gsd-beads-dgmc).

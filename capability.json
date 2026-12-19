@@ -125,9 +125,7 @@
         "skill": "beads-status"
       },
       "produces": [],
-      "consumes": [
-        "UAT.md"
-      ],
+      "consumes": [],
       "when": "beads.enabled",
       "onError": "skip"
     },
