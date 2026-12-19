@@ -8561,8 +8561,11 @@ class TestClosePhaseEpic(unittest.TestCase):
                  sync, "regenerate_beads_md",
                  **({"side_effect": regen} if isinstance(regen, list) else {"return_value": regen}),
              ) as self.regen, \
+             mock.patch.object(sync, "_gsd_verification_status", return_value=None), \
              mock.patch("subprocess.run", side_effect=side_effect), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            # gsd-core has no verdict here: these tests pin the frontmatter
+            # reader (TestClosePhaseEpicHardening covers the gsd-core query).
             if via_main:
                 rc = sync.main(["close-phase-epic", str(phase_dir)])
             else:
