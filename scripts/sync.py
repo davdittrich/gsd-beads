@@ -3596,6 +3596,52 @@ def _is_generated_beads_md(path):
     return bool(fm) and re.search(r"^generated_from:", fm.group(1), re.MULTILINE) is not None
 
 
+def _count_beads(phase_dir, epic_id, rows):
+    """BEADS.md's counts from the epic's `bd list` rows: (counts, None), or
+    (None, why) when they cannot be known. Writes only through the per-plan
+    parse-error note, so a caller that pre-parses every plan writes nothing."""
+    degraded_plans = []
+    ordinal_map = _resolve_task_ordinal_map(phase_dir, degraded_plans)
+    unmapped_open = 0
+    if _milestone_scoped(phase_dir):
+        problem = None
+        if degraded_plans:
+            # The ordinal map filters the shared epic's rows: a plan that
+            # failed to parse hides its own issues, so the counts are unknown.
+            problem = "degraded plan(s) " + ", ".join(degraded_plans)
+        else:
+            try:
+                known_ids = collect_scope_task_ids(phase_dir, epic_id) | ordinal_map.keys()
+            except (PlanParseError, OSError) as exc:
+                # A sibling phase's issues cannot be told apart from stray ones.
+                problem = f"sibling plan unreadable ({exc})"
+        if problem:
+            return None, problem
+        # The milestone epic is shared: other phases' children are not this
+        # phase's rows or counts (gsd-beads-cjbc.9). An open issue no plan of
+        # any phase names belongs to no phase, so it blocks all of them.
+        unmapped_open = sum(
+            1 for r in rows if r.get("id") not in known_ids and r.get("status") != "closed"
+        )
+        rows = [r for r in rows if r.get("id") in ordinal_map]
+    closed_count = sum(1 for r in rows if r.get("status") == "closed")
+    open_count = len(rows) - closed_count
+    # D-01/D-02: every open issue under this phase's epic scope counts, no
+    # priority/type filter; plus any unmapped milestone follow-up.
+    blocking_open = open_count + unmapped_open
+
+    completed_ids = _resolve_completed_task_ids(phase_dir)
+    diverged_count, task_status_by_id = _compute_diverged(
+        rows, ordinal_map, completed_ids, resolve_phase(phase_dir).superseded()
+    )
+    if degraded_plans:
+        # A plan that failed to parse hides its issues from ordinal_map, and
+        # _compute_diverged skips them: the count is an undercount.
+        diverged_count = "unknown"
+    return (rows, ordinal_map, task_status_by_id, open_count, closed_count,
+            blocking_open, diverged_count, degraded_plans), None
+
+
 def regenerate_beads_md(phase_dir_arg, ws=None):
     """B11/execute:wave:pre (read-only) and execute:wave:post (unchanged):
     always fully overwrite `{phase_dir}/{padded_phase}-BEADS.md` from a
@@ -3714,46 +3760,15 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
         )
         return 1
 
-    degraded_plans = []
-    ordinal_map = _resolve_task_ordinal_map(phase_dir, degraded_plans)
-    unmapped_open = 0
-    if _milestone_scoped(phase_dir):
-        problem = None
-        if degraded_plans:
-            # The ordinal map filters the shared epic's rows: a plan that
-            # failed to parse hides its own issues, so the counts are unknown.
-            problem = "degraded plan(s) " + ", ".join(degraded_plans)
-        else:
-            try:
-                known_ids = collect_scope_task_ids(phase_dir, epic_id) | ordinal_map.keys()
-            except (PlanParseError, OSError) as exc:
-                # A sibling phase's issues cannot be told apart from stray ones.
-                problem = f"sibling plan unreadable ({exc})"
-        if problem:
-            write_unknown(argv)
-            print(f"BEADS.md: {problem} -- counts unknown, ship gate will block", file=sys.stderr)
-            return 1
-        # The milestone epic is shared: other phases' children are not this
-        # phase's rows or counts (gsd-beads-cjbc.9). An open issue no plan of
-        # any phase names belongs to no phase, so it blocks all of them.
-        unmapped_open = sum(
-            1 for r in rows if r.get("id") not in known_ids and r.get("status") != "closed"
-        )
-        rows = [r for r in rows if r.get("id") in ordinal_map]
-    closed_count = sum(1 for r in rows if r.get("status") == "closed")
-    open_count = len(rows) - closed_count
-    # D-01/D-02: every open issue under this phase's epic scope counts, no
-    # priority/type filter; plus any unmapped milestone follow-up.
-    blocking_open = open_count + unmapped_open
-
-    completed_ids = _resolve_completed_task_ids(phase_dir)
-    diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids, phase.superseded())
+    counts, problem = _count_beads(phase_dir, epic_id, rows)
+    if counts is None:
+        write_unknown(argv)
+        print(f"BEADS.md: {problem} -- counts unknown, ship gate will block", file=sys.stderr)
+        return 1
+    rows, ordinal_map, task_status_by_id, open_count, closed_count, blocking_open, diverged_count, degraded_plans = counts
     if degraded_plans:
-        # A plan that failed to parse hides its issues from ordinal_map, and
-        # _compute_diverged skips them: the count is an undercount. The row
-        # counts above are exact (per-phase mode counts every row), so only
-        # the gate field turns non-numeric; the table still renders.
-        diverged_count = "unknown"
+        # The row counts above are exact (per-phase mode counts every row), so
+        # only the gate field is non-numeric; the table still renders.
         print(
             "BEADS.md: degraded plan(s) " + ", ".join(degraded_plans)
             + " -- diverged unknown, ship gate will block",
@@ -4186,7 +4201,8 @@ def ship_gate(phase_dir_arg, ws=None):
     """gh#37: the blocking ship:pre gate (a command-exit-zero predicate, so
     gsd-core blocks on any non-zero exit). Exits 0 only when beads is disabled,
     the phase is listed in `beads.legacy_phases`, or BEADS.md says
-    blocking_open and diverged are both 0. Everything else, including an
+    blocking_open and diverged are both 0 and live bd agrees (gh#40; it writes
+    nothing). Everything else, including an
     unreadable config, blocks: an epic-less phase that is not listed may be a
     failed plan:post sync, so absence is never taken as "never had beads"."""
     _gsd.cache_clear()
@@ -4210,7 +4226,35 @@ def ship_gate(phase_dir_arg, ws=None):
                 file=sys.stderr,
             )
             return 1
+    try:
+        problem = _live_beads_problem(phase.dir)
+    except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        problem = str(exc)
+    if problem:
+        print(f"ship-gate: live bd not clean ({_sanitize_notice_value(problem, 200)})", file=sys.stderr)
+        return 1
     return 0
+
+
+def _live_beads_problem(phase_dir):
+    """None when live bd counts zero blocking and zero diverged for the phase,
+    else why not. Read-only: no bd_available() (it may `bd init`), and every
+    plan is parsed first, so the STATE.md parse-error note never fires."""
+    for plan_path in resolve_phase(phase_dir).plans().values():
+        parse_plan(plan_path)
+    epic_id = resolve_phase_epic(phase_dir)
+    if epic_id is None:
+        return "no plan names an epic"
+    rows = _checked_bd_list_rows(run_bd(_beads_md_argv(epic_id)))
+    if rows is None:
+        return "bd list failed"
+    counts, problem = _count_beads(phase_dir, epic_id, rows)
+    if counts is None:
+        return problem
+    blocking_open, diverged = counts[5], counts[6]
+    if blocking_open or diverged:
+        return f"blocking_open={blocking_open}, diverged={diverged}; refresh BEADS.md"
+    return None
 
 
 def ship_override(phase_dir_arg, ws=None):

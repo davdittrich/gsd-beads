@@ -78,7 +78,7 @@ It rewrites `BEADS.md` from live `bd` state, recomputing `blocking_open` and `di
 
 ## Step 2c -- ship:pre: re-check live state, record an override
 
-The ship gate already reads the `verify:post` snapshot of `BEADS.md`; issues opened since then are
+The ship gate already compared `BEADS.md` with live `bd`; issues opened since then are
 unseen. First read `beads.legacy_phases` (`gsd_run query config-get beads.legacy_phases --default '[]'`). A phase listed there is
 exempt: print nothing and stop. For any other phase, run Step 2b's command, which regenerates
 `BEADS.md` from live `bd`. Then read
