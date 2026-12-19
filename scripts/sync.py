@@ -436,21 +436,76 @@ class GsdToolsError(ValueError):
     """gsd-tools is missing, failed, or printed no JSON: the answer is unknown."""
 
 
-def _gsd_tools_argv(root):
-    """gsd-tools in the order gsd-core workflows search: ${RUNTIME_DIR:-project
-    root}, ${CLAUDE_CONFIG_DIR:-~/.claude}, ${CODEX_HOME:-~/.codex}, then PATH."""
-    for base in (
-        os.environ.get("RUNTIME_DIR") or root,
-        os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude",
-        os.environ.get("CODEX_HOME") or Path.home() / ".codex",
-    ):
-        tools = Path(base) / "gsd-core" / "bin" / "gsd-tools.cjs"
+def _git_line(start, *args):
+    """First stdout line of `git -C start <args>`, "" on any failure."""
+    try:
+        result = subprocess.run(["git", "-C", str(start), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return result.stdout.partition("\n")[0] if result.returncode == 0 else ""
+
+
+def _gsd_homes():
+    """gsd-core 1.25.0's runtime homes, in its preamble's order."""
+    env, home = os.environ.get, Path.home()
+    xdg = env("XDG_CONFIG_HOME") or home / ".config"
+    return [
+        env("CLAUDE_CONFIG_DIR") or home / ".claude",
+        env("ANTIGRAVITY_CONFIG_DIR") or home / ".gemini/antigravity",
+        home / ".gemini/antigravity-ide",
+        home / ".gemini/antigravity-cli",
+        env("AUGMENT_CONFIG_DIR") or home / ".augment",
+        env("CLINE_CONFIG_DIR") or home / ".cline",
+        env("CODEBUDDY_CONFIG_DIR") or home / ".codebuddy",
+        env("CODEX_HOME") or home / ".codex",
+        env("COPILOT_CONFIG_DIR") or env("COPILOT_HOME") or home / ".copilot",
+        env("CURSOR_CONFIG_DIR") or home / ".cursor",
+        env("HERMES_HOME") or home / ".hermes",
+        env("KILO_CONFIG_DIR") or Path(xdg) / "kilo",
+        env("KIMI_CONFIG_DIR") or home / ".config/agents",
+        home / ".agents",
+        env("KIMI_CODE_HOME") or home / ".kimi-code",
+        env("OPENCODE_CONFIG_DIR") or Path(xdg) / "opencode",
+        env("PI_CODING_AGENT_DIR") or home / ".pi/agent",
+        env("QWEN_CONFIG_DIR") or home / ".qwen",
+        env("TRAE_CONFIG_DIR") or home / ".trae",
+        env("WINDSURF_CONFIG_DIR") or home / ".codeium/windsurf",
+        env("ZCODE_CONFIG_DIR") or home / ".zcode",
+        env("GROK_AGENTS_HOME") or home / ".agents",
+    ]
+
+
+@functools.cache
+def _gsd_tools_argv(start):
+    """gsd-tools found as gsd-core 1.25.0's workflow preamble finds it
+    (workflows/ship.md, step initialize): gsd-core/, .claude/gsd-core/,
+    .codex/gsd-core/ under ${RUNTIME_DIR:-git toplevel of `start`, else
+    `start`}, then under the main worktree, then each runtime home, then a
+    `gsd_run` on PATH that proves its identity. Memoized until the next verb
+    entry (`_verb_phase`)."""
+    runtime = os.environ.get("RUNTIME_DIR") or _git_line(start, "rev-parse", "--show-toplevel") or start
+
+    def bases():
+        yield from (Path(runtime, sub) for sub in ("", ".claude", ".codex"))
+        main = _git_line(runtime, "worktree", "list", "--porcelain")
+        if main.startswith("worktree "):
+            yield from (Path(main[len("worktree "):], sub) for sub in ("", ".claude", ".codex"))
+        yield from map(Path, _gsd_homes())
+
+    for base in bases():
+        tools = base / "gsd-core" / "bin" / "gsd-tools.cjs"
         if tools.is_file():
-            return ["node", str(tools)]
-    found = shutil.which("gsd-tools")
-    if found is None:
-        raise GsdToolsError("gsd-tools not found")
-    return [found]
+            return ("node", str(tools))
+    found = shutil.which("gsd_run")
+    try:
+        identity = found and subprocess.run(
+            [found, "runtime-identity", "--raw"], capture_output=True, text=True, timeout=GSD_TOOLS_TIMEOUT
+        ).stdout.rstrip("\n")
+    except (OSError, subprocess.SubprocessError):
+        identity = ""
+    if identity and identity.startswith('{"packageName":"@opengsd/gsd-core"') and identity.endswith("}"):
+        return (found,)
+    raise GsdToolsError("gsd-tools not found")
 
 
 # Bound at import: tests fake bd by patching subprocess.run; gsd-tools stays real.
@@ -628,6 +683,7 @@ def _verb_phase(arg, label, ws=None):
     if isinstance(arg, Phase):
         return arg
     _gsd.cache_clear()
+    _gsd_tools_argv.cache_clear()
     try:
         phase = resolve_phase(arg, ws)
         if read_beads_enabled(phase):
@@ -4311,6 +4367,7 @@ def ship_gate(phase_dir_arg, ws=None):
     unreadable config, blocks: an epic-less phase that is not listed may be a
     failed plan:post sync, so absence is never taken as "never had beads"."""
     _gsd.cache_clear()
+    _gsd_tools_argv.cache_clear()
     try:
         phase = resolve_phase(phase_dir_arg, ws)
         if not read_beads_enabled(phase) or phase.padded in phase.config("legacy_phases", []):

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -38,10 +39,10 @@ class TestPhaseScope(unittest.TestCase):
         path.mkdir(parents=True)
         return path
 
-    def run_main(self, *argv, env=None):
+    def run_main(self, *argv, env=None, cwd=None):
         out = io.StringIO()
         prev = Path.cwd()
-        os.chdir(self.root)
+        os.chdir(cwd or self.root)
         try:
             with mock.patch.object(sync, "bd_available", return_value=False), \
                  mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
@@ -95,6 +96,31 @@ class TestPhaseScope(unittest.TestCase):
         )
         rc, _ = self.run_main("ship-gate", str(phase), env={"RUNTIME_DIR": str(self.root / "rt")})
         self.assertEqual(rc, 1)
+
+    def only_install_at(self, *parts):
+        """Env and a link where gsd-core is found only at root/<parts>/gsd-core."""
+        target = self.root.joinpath(*parts, "gsd-core")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(GSD_TOOLS.parent.parent)
+        empty = self.root / "empty"
+        empty.mkdir()
+        homes = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME")
+        return {**{k: str(empty) for k in homes}, "PATH": str(Path(shutil.which("node")).parent)}
+
+    def test_locator_finds_project_claude_install(self):
+        self.write("config.json", json.dumps({"beads": {"enabled": False}}))
+        phase = self.phase("phases/03-x")
+        rc, _ = self.run_main("ship-gate", str(phase), env=self.only_install_at(".claude"))
+        self.assertEqual(rc, 0)
+
+    def test_locator_starts_at_git_toplevel(self):
+        phase = self.phase("phases/03-x")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        env = self.only_install_at()
+        (self.root / "sub").mkdir()
+        rc, out = self.run_main("beads-recall", "3", env=env, cwd=self.root / "sub")
+        self.assertEqual(rc, 0)
+        self.assertTrue((phase / "03-BEADS-RECALL.md").is_file(), out)
 
     def test_status_without_arg_prints_usage(self):
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
