@@ -147,9 +147,7 @@
         "skill": "beads-status"
       },
       "produces": [],
-      "consumes": [
-        "BEADS.md"
-      ],
+      "consumes": [],
       "when": "beads.enabled",
       "onError": "skip"
     },
@@ -159,9 +157,7 @@
         "skill": "beads-close"
       },
       "produces": [],
-      "consumes": [
-        "BEADS.md"
-      ],
+      "consumes": [],
       "when": "beads.enabled",
       "onError": "skip"
     }

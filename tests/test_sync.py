@@ -7521,10 +7521,15 @@ class TestBeadsCloseSteps(unittest.TestCase):
         (close,) = self._steps("ship:pre", "beads-close")
         step = self.cap["steps"][close]
         self.assertEqual(step["produces"], [])
-        self.assertEqual(step["consumes"], ["BEADS.md"])
         self.assertEqual(step["onError"], "skip")
         self.assertEqual(step["when"], "beads.enabled")
         self.assertGreater(close, self._steps("ship:pre", "beads-status")[0])
+
+    def test_ship_pre_steps_consume_nothing(self):
+        # gsd-core skips a step whose consumed artifact is absent; both ship:pre
+        # steps regenerate BEADS.md themselves (gsd-beads-dgmc).
+        steps = [s for s in self.cap["steps"] if s["point"] == "ship:pre"]
+        self.assertEqual([s["consumes"] for s in steps], [[], []])
 
     def test_skill_files(self):
         close = (self.ROOT / "skills/beads-close/SKILL.md").read_text(encoding="utf-8")
