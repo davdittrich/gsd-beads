@@ -146,8 +146,18 @@ class TestPlanSource(unittest.TestCase):
         beta = self.write("03-01-beta-PLAN.md", plan("Beta task"))
         self.assertEqual(self.run_main("create-issues", "3")[0], 0)
         self.write("03-01-SUMMARY.md", SUMMARY)  # gsd-core pairs it with both plans
-        self.run_main("reconcile-stale-closed", "3")
+        out = self.run_main("reconcile-stale-closed", "3")[1]
         self.assertEqual([self.bd_status(self.task_id(p)) for p in (alpha, beta)], ["open", "open"])
+        self.assertIn("03-01-alpha closes nothing: 03-01-SUMMARY.md also pairs with another plan", out)
+
+    def test_blocked_summary_names_its_reason(self):
+        self.bd_init()
+        live = self.write("03-01-PLAN.md", plan("Live task"))
+        self.assertEqual(self.run_main("create-issues", "3")[0], 0)
+        self.write("03-01-SUMMARY.md", "---\nstatus: blocked\n---\n")
+        out = self.run_main("close-wave", "3", "03-01")[1]
+        self.assertEqual(self.bd_status(self.task_id(live)), "open")
+        self.assertIn("03-01 closes nothing: SUMMARY status is blocked", out)
 
     def test_has_summary_mismatch_closes_nothing(self):
         self.bd_init()
@@ -164,8 +174,9 @@ class TestPlanSource(unittest.TestCase):
 
         flipped.cache_clear = real.cache_clear
         with mock.patch.object(sync, "_gsd", flipped):
-            self.run_main("reconcile-stale-closed", "3")
+            out = self.run_main("reconcile-stale-closed", "3")[1]
         self.assertEqual(self.bd_status(self.task_id(live)), "open")
+        self.assertIn("03-01 closes nothing: SUMMARY pairing disagrees with gsd-core", out)
 
     def test_summary_candidates_parity_with_gsd_core(self):
         layouts = {

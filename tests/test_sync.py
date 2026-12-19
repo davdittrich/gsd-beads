@@ -11475,7 +11475,8 @@ class TestSummaryStatusAllowlist(unittest.TestCase):
             plan_a = (FIXTURES_DIR / "plan-wave-a.md").read_text(encoding="utf-8")
             phase_dir = _write_wave_workspace(Path(tmp), [("01-04", plan_a, True)])
             (phase_dir / "01-04-SUMMARY.md").write_text(summary_text, encoding="utf-8")
-            return sync.find_completed_task_ids(sync.resolve_phase(phase_dir), "01-04")
+            phase = sync.resolve_phase(phase_dir)
+            return sync.find_completed_task_ids(phase.plans()["01-04"], phase.summaries()["01-04"][0])
 
     def test_complete_variants_count_as_complete(self):
         for fm in ("status: complete", "status: Complete", 'status: "complete"',

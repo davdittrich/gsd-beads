@@ -622,21 +622,32 @@ class Phase(NamedTuple):
         or a non-canonical name): never complete, never closed automatically."""
         return self.plans().keys() - self._index().keys()
 
-    def summary(self, plan_id):
-        """SUMMARY.md of live plan `plan_id`, or None: none, superseded, the
-        SUMMARY pairs with another plan too, or the mirrored pairing
-        (`summary_candidates`) disagrees with gsd-core's has_summary."""
-        live = self._index()
-        if plan_id not in live:
-            return None
+    def summaries(self):
+        """{live plan id: (SUMMARY.md, None) or (None, why not)}; why is None
+        when nothing pairs yet. Refused: the mirrored pairing
+        (`summary_candidates`) disagrees with gsd-core's has_summary, the
+        SUMMARY pairs with another plan too, or its status is blocked."""
         rel = {i: p.relative_to(self.dir).as_posix() for i, p in self.plans().items()}
-        summaries = set(self._listed("summaries"))
-        found = [s for s in summary_candidates(rel[plan_id]) if s in summaries]
-        countable = [s for s in found if not _is_blocked_status(_read_summary_status(self.dir / s))]
-        if not found or bool(countable) != live[plan_id]:
-            return None
-        owners = [i for i, r in rel.items() if found[0] in summary_candidates(r)]
-        return self.dir / found[0] if owners == [plan_id] else None
+        listed = set(self._listed("summaries"))
+        owners = {}
+        for plan_id, path in rel.items():
+            for name in summary_candidates(path):
+                owners.setdefault(name, set()).add(plan_id)
+        out = {}
+        for plan_id, has_summary in self._index().items():
+            found = [s for s in summary_candidates(rel[plan_id]) if s in listed]
+            blocked = [_is_blocked_status(_read_summary_status(self.dir / s)) for s in found]
+            if not found:
+                out[plan_id] = (None, None)
+            elif (False in blocked) != has_summary:
+                out[plan_id] = (None, "SUMMARY pairing disagrees with gsd-core")
+            elif owners[found[0]] != {plan_id}:
+                out[plan_id] = (None, f"{found[0]} also pairs with another plan")
+            elif blocked[0]:
+                out[plan_id] = (None, "SUMMARY status is blocked")
+            else:
+                out[plan_id] = (self.dir / found[0], None)
+        return out
 
 
 def _phase_scope(phase_dir):
@@ -2337,9 +2348,10 @@ def _resolve_completed_task_ids(phase):
     (_task_authority_error, a ValueError distinct from PlanParseError) still
     raises -- that invariant is unrelated to gh-17 and is left unchanged."""
     completed_ids = set()
-    for plan_id, plan_path in phase.plans().items():
-        with _degrade_on_parse_error(phase, plan_path):
-            ids, _skipped = find_completed_task_ids(phase, plan_id)
+    plans = phase.plans()
+    for plan_id, (summary_path, _) in phase.summaries().items():
+        with _degrade_on_parse_error(phase, plans[plan_id]):
+            ids, _skipped = find_completed_task_ids(plans[plan_id], summary_path)
             completed_ids.update(ids)
     return completed_ids
 
@@ -2368,8 +2380,7 @@ def _resolve_marked_issue_ids(phase):
     """
     ids = set()
     rejected = 0
-    for plan_id in phase.plans():
-        summary_path = phase.summary(plan_id)
+    for summary_path, _ in phase.summaries().values():
         if summary_path is None:
             continue
         if not _is_complete_status(_read_summary_status(summary_path)):
@@ -2472,8 +2483,9 @@ def _read_summary_status(summary_path):
     return status_match.group(1) if status_match else None
 
 
-def find_completed_task_ids(phase, plan_id):
-    """Return (task_ids, skipped_count) for one plan in a wave.
+def find_completed_task_ids(plan_path, summary_path):
+    """Return (task_ids, skipped_count) for one plan in a wave, given its
+    SUMMARY.md as `Phase.summaries` pairs it (None: nothing to close).
 
     Completion is plan-granular: a plan whose SUMMARY.md exists has finished
     every one of its tasks (gsd-core's own completion marker -- see
@@ -2488,12 +2500,9 @@ def find_completed_task_ids(phase, plan_id):
     yet contributes nothing. Within a complete plan, a task with no <beads-id> (never synced, e.g. a checkpoint task)
     is counted skipped rather than raised.
     """
-    plan_path, summary_path = phase.plans().get(plan_id), phase.summary(plan_id)
     if summary_path is None:
         return [], 0
     status = _read_summary_status(summary_path)
-    if _is_blocked_status(status):
-        return [], 0
     try:
         _, _, tasks = parse_plan(plan_path)
     except PlanParseError as exc:
@@ -2568,21 +2577,30 @@ def filter_open_ids(ids, phase, epic_id):
     return [i for i in ids if i in open_ids]
 
 
+def _completed_by_plan(phase, plan_ids, label):
+    """([(plan id, its completed task ids)], skipped task count) over
+    `plan_ids`; prints one line for each plan whose SUMMARY closes nothing,
+    with the reason."""
+    plans, summaries = phase.plans(), phase.summaries()
+    counts, skipped_total = [], 0
+    for plan_id in plan_ids:
+        summary_path, why = summaries.get(plan_id, (None, None))
+        if why:
+            print(f"{label}: {_sanitize_notice_value(plan_id)} closes nothing: {_sanitize_notice_value(why, 200)}")
+        ids, skipped = find_completed_task_ids(plans.get(plan_id), summary_path)
+        counts.append((plan_id, ids))
+        skipped_total += skipped
+    return counts, skipped_total
+
+
 def close_wave(phase_dir_arg, plan_ids, ws=None):
     phase = _verb_phase(phase_dir_arg, "close-wave", ws)
     if phase is None:
         return 0
 
-    all_ids = []
-    skipped_total = 0
-    plan_counts = []
     try:
         epic_id = resolve_phase_epic(phase)
-        for plan_id in plan_ids:
-            ids, skipped = find_completed_task_ids(phase, plan_id)
-            all_ids.extend(ids)
-            skipped_total += skipped
-            plan_counts.append((plan_id, len(ids)))
+        plan_counts, skipped_total = _completed_by_plan(phase, plan_ids, "close-wave")
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"close-wave: {exc}", file=sys.stderr)
         return 1
@@ -2593,7 +2611,7 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
 
     # De-duplicate while preserving order, in case the same task id is
     # somehow named twice across the wave's plans.
-    unique_ids = list(dict.fromkeys(all_ids))
+    unique_ids = list(dict.fromkeys(i for _, ids in plan_counts for i in ids))
     try:
         to_close = filter_open_ids(unique_ids, phase, epic_id)
     except BdTransientError:
@@ -2607,7 +2625,7 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
             print("close-wave: bd close failed (details on stderr)")
             print(f"close-wave: bd close failed: {result.stderr.strip()}", file=sys.stderr)
 
-    per_plan = ", ".join(f"{_sanitize_notice_value(pid)}:{n}" for pid, n in plan_counts)
+    per_plan = ", ".join(f"{_sanitize_notice_value(pid)}:{len(ids)}" for pid, ids in plan_counts)
     print(
         f"Closed {len(to_close)} issue(s) across {len(plan_ids)} plan(s) ({per_plan}); "
         f"skipped {skipped_total} task(s) (no beads-id or plan not complete)"
@@ -2627,14 +2645,9 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
         return 0
     phase_dir = phase.dir
     plan_ids = phase.plans()
-    completed_ids = set()
-    skipped_total = 0
     try:
         epic_id = resolve_phase_epic(phase)
-        for plan_id in plan_ids:
-            ids, skipped = find_completed_task_ids(phase, plan_id)
-            completed_ids.update(ids)
-            skipped_total += skipped
+        plan_counts, skipped_total = _completed_by_plan(phase, plan_ids, "reconcile-stale-closed")
     except (OSError, UnicodeDecodeError, ValueError) as exc:
         print(f"reconcile-stale-closed: {exc}", file=sys.stderr)
         return 1
@@ -2643,7 +2656,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
         _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
 
-    completed_ids = sorted(completed_ids)
+    completed_ids = sorted({i for _, ids in plan_counts for i in ids})
     try:
         to_close = filter_open_ids(completed_ids, phase, epic_id)
     except BdTransientError:
