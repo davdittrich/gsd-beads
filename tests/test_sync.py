@@ -11856,10 +11856,9 @@ class TestBdVersionFloor(unittest.TestCase):
 
 
 class TestShipPreLiveRecheck(unittest.TestCase):
-    """gsd-beads-cjbc.70: gsd-core evaluates the ship:pre gates on the
-    verify:post BEADS.md snapshot and dispatches steps only after them, so
-    Step 2c must regenerate from live bd before it decides, and block the
-    ship itself when the fresh counts are not zero."""
+    """gsd-beads-cjbc.70: gsd-core dispatches steps after the ship:pre gates,
+    so under beads.ship_gate false Step 2c regenerates from live bd before it
+    records the bypass. With the gate on, only the gate blocks."""
 
     SKILL = Path(__file__).resolve().parents[1] / "skills" / "beads-status" / "SKILL.md"
 
@@ -11874,12 +11873,12 @@ class TestShipPreLiveRecheck(unittest.TestCase):
         self.assertNotIn("gsd_run", section)
         self.assertNotIn("config-get", section)
 
-    def test_blocks_the_ship_on_fresh_nonzero_counts(self):
+    def test_step_reports_a_bypass_and_claims_no_block(self):
         section = self._step_2c()
-        for text in ("SHIP BLOCKED", "unknown", "do not push"):
-            self.assertIn(text, section)
+        self.assertIn("records a bypass", section)
+        self.assertNotIn("SHIP BLOCKED", section)
 
-    def _recheck(self, fields, ship_gate=True, override_rc=0):
+    def _recheck(self, fields, ship_gate=False, override_rc=0):
         phase = mock.Mock(padded="01", config=lambda key, default: {"legacy_phases": [], "ship_gate": ship_gate}[key])
         out = io.StringIO()
         with mock.patch.object(sync, "_ship_phase", return_value=phase), \
@@ -11898,18 +11897,27 @@ class TestShipPreLiveRecheck(unittest.TestCase):
     def test_recheck_is_silent_on_fresh_zero_counts(self):
         self.assertEqual(self._recheck({"blocking_open": "0", "diverged": "0"}), (0, "", 0))
 
-    def test_recheck_blocks_or_records_on_nonzero_counts(self):
-        rc, out, overrides = self._recheck({"blocking_open": "2", "diverged": "0"})
-        self.assertEqual((rc, overrides), (1, 0))
-        self.assertIn("SHIP BLOCKED: beads reports blocking_open=2 diverged=0", out)
-        self.assertEqual(self._recheck({"blocking_open": "2"}, ship_gate=False), (0, "", 1))
+    def test_gate_on_leaves_nonzero_counts_to_the_gate(self):
+        """gsd-beads-i7e7.67: a step cannot stop a ship, so with the gate on
+        ship-check prints nothing and touches nothing."""
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_dir = _write_ship_override_workspace(Path(tmp).resolve(), _ship_override_beads_md_text())
+            before = _tree(Path(tmp))
+            out = io.StringIO()
+            with mock.patch.object(sync, "bd_available", return_value=False), contextlib.redirect_stdout(out):
+                rc = sync.main(["ship-check", str(phase_dir)])
+            self.assertEqual((rc, out.getvalue()), (0, ""))
+            self.assertEqual(_tree(Path(tmp)), before)
 
-    def test_unrecorded_bypass_blocks(self):
-        rc, out, _ = self._recheck({"blocking_open": "2"}, ship_gate=False, override_rc=1)
+    def test_recheck_records_a_bypass_on_nonzero_counts(self):
+        self.assertEqual(self._recheck({"blocking_open": "2"}), (0, "", 1))
+
+    def test_unrecorded_bypass_fails(self):
+        rc, out, _ = self._recheck({"blocking_open": "2"}, override_rc=1)
         self.assertEqual(rc, 1)
-        self.assertIn("SHIP BLOCKED: bypass not recorded", out)
+        self.assertIn("ship-check: bypass not recorded", out)
 
-    def test_pushed_head_bypass_blocks(self):
+    def test_pushed_head_bypass_fails(self):
         phase = mock.Mock(spec=sync.Phase, padded="01", root=Path("/nonexistent"),
                           config=lambda key, default: {"legacy_phases": [], "ship_gate": False}[key])
         out = io.StringIO()
@@ -11922,7 +11930,7 @@ class TestShipPreLiveRecheck(unittest.TestCase):
             rc = sync.ship_recheck("01")
         self.assertEqual(rc, 1)
         self.assertIn("sync.py ship-override <phase>", out.getvalue())
-        self.assertIn("SHIP BLOCKED: bypass not recorded", out.getvalue())
+        self.assertIn("ship-check: bypass not recorded", out.getvalue())
 
     def test_cli_verbs(self):
         for verb, target in (("ship-check", "ship_recheck"), ("ship-override", "ship_override")):

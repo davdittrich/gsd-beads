@@ -174,18 +174,17 @@ class TestPhaseScope(unittest.TestCase):
         self.write("workstreams/w/config.json", json.dumps({"beads": {"ship_gate": False}}))
         phase = self.phase("workstreams/w/phases/03-x")
         _, out = self.run_main("ship-check", str(phase))
-        self.assertNotIn("SHIP BLOCKED: beads reports", out)
-        self.assertIn("SHIP BLOCKED: bypass not recorded", out)  # no git repo to amend
-        _, out = self.run_main("ship-check", str(self.phase("phases/03-y")))
-        self.assertIn("SHIP BLOCKED: beads reports blocking_open=unknown diverged=unknown", out)
+        self.assertIn("ship-check: bypass not recorded", out)  # no git repo to amend
+        rc, out = self.run_main("ship-check", str(self.phase("phases/03-y")))
+        self.assertEqual((rc, out), (0, ""))  # gate on: the gate blocks, not this step
 
     def test_ship_check_unresolved_phase_blocks(self):
         self.phase("phases/03-x")
         rc, out = self.run_main("ship-check", "9")
         self.assertEqual(rc, 1)
-        self.assertIn("SHIP BLOCKED", out)
+        self.assertIn("ship-check:", out)
 
-    def test_ship_check_bd_timeout_blocks_or_records_unknown(self):
+    def test_ship_check_bd_timeout_is_silent_or_records_unknown(self):
         phase = self.phase("phases/03-x")
         (phase / "03-01-PLAN.md").write_text(
             "---\nphase: 03-x\nplan: 01\nbeads_epic: ep-1\n---\n\n<tasks>\n</tasks>\n", encoding="utf-8")
@@ -202,9 +201,7 @@ class TestPhaseScope(unittest.TestCase):
             with mock.patch.object(sync, "run_bd", side_effect=run_bd):
                 return self.run_main("ship-check", str(phase), bd=True)
 
-        rc, out = check()
-        self.assertEqual(rc, 1)
-        self.assertIn("SHIP BLOCKED: beads reports blocking_open=unknown diverged=unknown", out)
+        self.assertEqual(check(), (0, ""))
         git = ["git", "-C", str(self.root)]
         subprocess.run(["git", "init", "-q", str(self.root)], check=True)
         subprocess.run(git + ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)

@@ -197,8 +197,8 @@ blocks. For a gsd-core installed at a custom `--config-dir`, set `CLAUDE_CONFIG_
 
 At `ship:pre` the gate passes only when `BEADS.md` and a read-only live `bd` count are both zero.
 A wave close and `verify:post` regenerate the file; a gate failure prints the command that
-refreshes it. `beads-status` then regenerates `BEADS.md` once more and blocks the ship on a
-nonzero count unless `beads.ship_gate` is `false`. Setting it to `false` while either field is non-zero does not silently skip the gate: the bypass
+refreshes it. Setting `beads.ship_gate` to `false` while either field is non-zero does not silently
+skip the gate: `beads-status` regenerates `BEADS.md` and the bypass
 is recorded as a `Beads-Override:` git trailer on the amended ship commit plus a best-effort `bd`
 comment on the phase epic, and the amend is refused when HEAD is already pushed.
 

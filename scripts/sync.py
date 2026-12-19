@@ -4495,21 +4495,19 @@ def _ship_phase(arg, ws=None):
 
 def ship_recheck(phase_dir_arg, ws=None):
     """ship:pre after the gate (beads-status step 2c; CLI `ship-check`):
-    issues opened since the gate read BEADS.md are unseen, so regenerate it.
-    Silent when beads is disabled, for a legacy phase, or for counts of 0.
-    Else, with `beads.ship_gate` false, record the bypass (`ship_override`);
-    otherwise, or when the bypass is not recorded or the phase or config is
-    not resolved, print SHIP BLOCKED and exit 1. Config is read in the
-    phase's own scope."""
+    record a `beads.ship_gate=false` bypass (`ship_override`). A step cannot
+    stop a ship (gsd-core ship.md), so with the gate on it does nothing: the
+    gate blocks. Else regenerate BEADS.md from live bd and record unless both
+    counts are 0. Exit 1 when the bypass is not recorded or the phase or
+    config is not resolved. Config is read in the phase's own scope."""
     try:
         phase = _ship_phase(phase_dir_arg, ws)
-        if phase is None:
+        if phase is None or phase.config("ship_gate", True) is not False:
             return 0
-        gate_on = phase.config("ship_gate", True) is not False
     except (ValueError, OSError, RuntimeError) as exc:
-        print(f"SHIP BLOCKED: phase or beads config not resolved ({_sanitize_notice_value(exc)}). Do not push or create a PR.")
+        print(f"ship-check: phase or beads config not resolved ({_sanitize_notice_value(exc)})")
         return 1
-    # A failed regeneration leaves the counts unknown, which blocks or is recorded.
+    # A failed regeneration leaves the counts unknown, which is recorded.
     try:
         regenerate_beads_md(phase)
         snap = _read_beads_md_frontmatter(phase)
@@ -4518,16 +4516,9 @@ def ship_recheck(phase_dir_arg, ws=None):
     counts = {k: snap.get(k, "unknown") for k in ("blocking_open", "diverged")}
     if set(counts.values()) == {"0"}:
         return 0
-    if not gate_on:
-        if ship_override(phase, fields={"epic": snap.get("epic", ""), **counts}) == 0:
-            return 0
-        print("SHIP BLOCKED: bypass not recorded (see above). Do not push or create a PR.")
-        return 1
-    print(
-        f"SHIP BLOCKED: beads reports blocking_open={_sanitize_notice_value(counts['blocking_open'])} "
-        f"diverged={_sanitize_notice_value(counts['diverged'])} since the gate read BEADS.md. "
-        "Do not push or create a PR; resolve them and rerun the ship."
-    )
+    if ship_override(phase, fields={"epic": snap.get("epic", ""), **counts}) == 0:
+        return 0
+    print("ship-check: bypass not recorded (see above)")
     return 1
 
 
@@ -4700,7 +4691,7 @@ def _main(argv):
     wave_status_p.add_argument("plan_ids", nargs="+")
     sub.add_parser(
         "ship-check",
-        help="ship:pre re-check: regenerate BEADS.md; nonzero or unknown counts block the ship, or with beads.ship_gate=false record the bypass",
+        help="ship:pre: with beads.ship_gate=false, regenerate BEADS.md and record the bypass of nonzero or unknown counts",
         parents=[phase_p],
     )
     sub.add_parser(

@@ -76,9 +76,9 @@ python3 -I "$SYNC_PY" regenerate-beads-md <phase directory>
 It rewrites `BEADS.md` from live `bd` state, recomputing `blocking_open` and `diverged` for
 `ship:pre`'s gate, prints no block, and changes nothing in `bd`. Report its stdout.
 
-## Step 2c -- ship:pre: re-check live state, record an override
+## Step 2c -- ship:pre: record an override
 
-The ship gate cannot see issues opened after it read `BEADS.md`. Run one Bash call with the
+The ship gate blocks; a step cannot. This step only records a bypass. Run one Bash call with the
 phase:
 
 ```bash
@@ -96,13 +96,14 @@ fi
 python3 -I "$SYNC_PY" ship-check <phase directory>
 ```
 
-It reads `beads.legacy_phases` and `beads.ship_gate` in the phase's own scope and regenerates
-`BEADS.md`. A nonzero or `unknown` count blocks; a missing `BEADS.md` counts as `unknown`.
+It reads `beads.legacy_phases` and `beads.ship_gate` in the phase's own scope. With the gate on
+it does nothing. With `beads.ship_gate` `false` it regenerates `BEADS.md` and records a bypass
+when a count is not `0`; a missing `BEADS.md` counts as `unknown`.
 
 - If it exits 0 and prints nothing, continue.
-- If it prints `SHIP BLOCKED` or exits non-zero, do not push or create a PR, and stop.
-- If `beads.ship_gate` is `false` and a count is not `0`, it records the bypass: report its stdout
-  (the Git trailer line, and the bd comment outcome or skip notice).
+- If it records a bypass, report its stdout (the Git trailer line, and the bd comment outcome or
+  skip notice).
+- If it exits non-zero, report that the bypass or check failed, with its stdout.
 
 If HEAD is already pushed, the notice is advisory.
 
