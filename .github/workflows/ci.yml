@@ -95,16 +95,6 @@ jobs:
       - name: PRIME.md skill ids resolve
         run: bash tests/test-prime-skill-ids.sh
 
-      # The live gsd_run / installed-workflow tests skip silently unless the
-      # provisioned gsd-core is discoverable: CLAUDE_CONFIG_DIR points the test
-      # helpers at it and gsd_run must resolve in a login shell. Scoped to this
-      # step so the auto-install smoke test above is unaffected.
-      - name: Expose gsd_run to login shells
-        run: |
-          set -euo pipefail
-          sudo ln -sf "$CODEX_HOME/gsd-core/bin/gsd_run" /usr/local/bin/gsd_run
-          bash -lc 'command -v gsd_run'
-
       # Stdlib unittest, not pytest -- N5 keeps this capability's dependencies
       # at `bd` plus the Python standard library, and CI must not widen that.
       - name: Beads sync tests

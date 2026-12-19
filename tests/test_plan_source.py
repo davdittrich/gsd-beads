@@ -17,7 +17,10 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import sync  # noqa: E402
 
-GSD_TOOLS = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "gsd-core" / "bin" / "gsd-tools.cjs"
+try:  # the gsd-core sync.py runs: one locator for code and tests
+    GSD_TOOLS = Path(sync._gsd_tools_argv(Path.cwd())[-1]).resolve().parent / "gsd-tools.cjs"
+except sync.GsdToolsError:
+    GSD_TOOLS = Path("/nonexistent/gsd-tools.cjs")
 needs_tools = unittest.skipUnless(
     (GSD_TOOLS.is_file() and shutil.which("bd")) or os.environ.get("CI"), "gsd-core or bd not installed"
 )

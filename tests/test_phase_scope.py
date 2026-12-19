@@ -15,8 +15,8 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import sync  # noqa: E402
+from test_plan_source import GSD_TOOLS  # noqa: E402
 
-GSD_TOOLS = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "gsd-core" / "bin" / "gsd-tools.cjs"
 needs_gsd = unittest.skipUnless(GSD_TOOLS.is_file() or os.environ.get("CI"), "gsd-core not installed")
 STATE = "---\nmilestone: v1\n---\n\n### Blockers/Concerns\n"
 

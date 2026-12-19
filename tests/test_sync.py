@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
 import sync  # noqa: E402
+from test_plan_source import GSD_TOOLS  # noqa: E402
 
 FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
 # bd_available() caches the `bd --version` floor check per process; pin it so
@@ -63,16 +64,10 @@ def _bd_on_path():
 
 
 def _gsd_tools_path():
-    """Resolve the installed gsd-core CLI shim, or None when absent -- guards
-    every live `gsd_run`-based test the same way `_bd_on_path` guards the
+    """gsd-tools.cjs as sync.py locates it, or None when absent -- guards
+    every live gsd-core test the same way `_bd_on_path` guards the
     bd-based ones (03-03 Task 1)."""
-    path = (
-        Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
-        / "gsd-core"
-        / "bin"
-        / "gsd-tools.cjs"
-    )
-    return path if path.exists() else None
+    return GSD_TOOLS if GSD_TOOLS.is_file() else None
 
 
 def _capability_json_has_ship_gate():
@@ -3297,30 +3292,9 @@ class TestIdentityBinding(unittest.TestCase):
             with mock.patch.object(sync, "run_bd", side_effect=_make_bd_side_effect()):
                 exit_code = sync.create_issues(str(plan_copy))
 
-            launcher_result = subprocess.run(
-                ["bash", "-lc", "command -v gsd_run"],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            if launcher_result.returncode != 0:
-                self.skipTest("gsd_run is not installed")
-            launcher_lines = [
-                line.strip() for line in launcher_result.stdout.splitlines() if line.strip()
-            ]
-            self.assertEqual(len(launcher_lines), 1)
-            launcher = Path(launcher_lines[0])
-            self.assertTrue(launcher.is_absolute())
-
-            canonical_result = subprocess.run(
-                ["readlink", "-f", "--", str(launcher)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-            self.assertEqual(canonical_result.returncode, 0, canonical_result.stderr)
-            canonical = Path(canonical_result.stdout.strip())
-            parser_path = canonical.parent / "lib" / "plan-document.cjs"
+            if _gsd_tools_path() is None:
+                self.skipTest("gsd-core is not installed")
+            parser_path = GSD_TOOLS.parent / "lib" / "plan-document.cjs"
             self.assertTrue(parser_path.is_file())
             self.assertTrue(os.access(parser_path, os.R_OK))
 
@@ -3343,31 +3317,9 @@ class TestIdentityBinding(unittest.TestCase):
         self.assertEqual(parser_result.returncode, 0, parser_result.stderr)
 
     def test_quoted_greater_than_projection_matches_installed_parser_boundary(self):
-        launcher_result = subprocess.run(
-            ["bash", "-lc", "command -v gsd_run"],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        if launcher_result.returncode != 0:
-            self.skipTest("gsd_run is not installed")
-        launcher_lines = [
-            line.strip()
-            for line in launcher_result.stdout.splitlines()
-            if line.strip()
-        ]
-        self.assertEqual(len(launcher_lines), 1)
-        launcher = Path(launcher_lines[0])
-        self.assertTrue(launcher.is_absolute())
-
-        canonical_result = subprocess.run(
-            ["readlink", "-f", "--", str(launcher)],
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        self.assertEqual(canonical_result.returncode, 0, canonical_result.stderr)
-        parser_path = Path(canonical_result.stdout.strip()).parent / "lib" / "plan-document.cjs"
+        if _gsd_tools_path() is None:
+            self.skipTest("gsd-core is not installed")
+        parser_path = GSD_TOOLS.parent / "lib" / "plan-document.cjs"
         self.assertTrue(parser_path.is_file())
         self.assertTrue(os.access(parser_path, os.R_OK))
 
