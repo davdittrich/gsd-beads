@@ -4589,27 +4589,27 @@ def _main(argv):
         parents=[phase_p],
     )
     close_p.add_argument("plan_ids", nargs="+")
-    reconcile_p = sub.add_parser(
+    sub.add_parser(
         "reconcile-stale-closed",
         help="Phase-wide idempotent backstop: close every task-complete issue still open in bd, across every plan in the phase (D-08)",
         parents=[phase_p],
     )
-    recall_p = sub.add_parser(
+    sub.add_parser(
         "beads-recall",
         help="Scan open bd issues and write BEADS-RECALL.md naming any issue touching this phase's scope",
         parents=[phase_p],
     )
-    regen_p = sub.add_parser(
+    sub.add_parser(
         "regenerate-beads-md",
         help="Fully overwrite BEADS.md from a live bd query (D-05..D-08 frontmatter/table shape)",
         parents=[phase_p],
     )
-    close_epic_p = sub.add_parser(
+    sub.add_parser(
         "close-phase-epic",
         help="Close the phase epic when VERIFICATION.md passed and every child is closed",
         parents=[phase_p],
     )
-    reconcile_report_p = sub.add_parser(
+    sub.add_parser(
         "reconcile-report",
         help="Read-only: list open recalled and non-plan epic-child tickets to reconcile before completing (gh-27)",
         parents=[phase_p],
@@ -4620,12 +4620,12 @@ def _main(argv):
         parents=[phase_p],
     )
     wave_status_p.add_argument("plan_ids", nargs="+")
-    ship_override_p = sub.add_parser(
+    sub.add_parser(
         "ship-override",
         help="ship:pre re-check: regenerate BEADS.md; nonzero counts block the ship, or with beads.ship_gate=false record the bypass (git trailer, best-effort bd comment; D-05)",
         parents=[phase_p],
     )
-    ship_gate_p = sub.add_parser(
+    sub.add_parser(
         "ship-gate",
         help="Exit 0 when the ship:pre gate passes (beads disabled, legacy phase, or BEADS.md counts 0), else 1 (gh#37)",
         parents=[phase_p],
@@ -4634,7 +4634,7 @@ def _main(argv):
         "migrate-todos",
         help="One-shot migration of .planning/todos/pending/ entries into bd issues (B12)",
     )
-    status_p = sub.add_parser(
+    sub.add_parser(
         "status",
         help="On-demand, read-only plan-task <-> bd issue mapping view for a phase, "
         "including orphans on both sides (B13)",
