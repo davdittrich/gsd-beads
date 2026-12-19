@@ -3960,20 +3960,16 @@ GSD_VERIFICATION_STATUSES = frozenset(
 
 def _gsd_verification_status(phase):
     """gsd-core's own verdict on the phase's verification, from
-    `gsd-tools query verification.status <dir> --pick status` (present from
-    gsd-core 1.12.0): one of GSD_VERIFICATION_STATUSES, so `stale` (a SUMMARY
-    newer than the report) is seen even when the frontmatter still says
-    `passed`. None when gsd-tools is not found (`_gsd_tools_argv`), fails,
-    times out or prints anything but exactly one of those tokens: the caller
-    then trusts the frontmatter alone."""
+    `gsd-tools query verification.status <dir>` (present from gsd-core
+    1.12.0): one of GSD_VERIFICATION_STATUSES, so `stale` (a SUMMARY newer
+    than the report) is seen even when the frontmatter still says `passed`.
+    None when gsd-tools cannot answer (`_gsd`) or its `status` is not one of
+    those tokens: the caller then trusts the frontmatter alone."""
     try:
-        result = subprocess.run(
-            [*_gsd_tools_argv(phase.root), "query", "verification.status", str(phase.dir), "--pick", "status"],
-            capture_output=True, text=True, timeout=10, cwd=phase.root,
-        )
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
+        data = _gsd(phase.root, phase.project, phase.ws, "query", "verification.status", str(phase.dir))
+    except GsdToolsError:
         return None
-    token = result.stdout.strip() if result.returncode == 0 and isinstance(result.stdout, str) else None
+    token = data.get("status") if isinstance(data, dict) else None
     return token if token in GSD_VERIFICATION_STATUSES else None
 
 

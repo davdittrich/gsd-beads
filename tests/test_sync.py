@@ -11700,19 +11700,21 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
         CompletedProcess or an exception to raise. Returns (closes, node_calls, out)."""
         node_calls = []
         bd_calls, bd_side = self._bd(self.CLOSED)
+        real = sync._run_gsd_tools
 
-        def side(argv, **kwargs):
-            if argv[0] == "node":
-                node_calls.append((list(argv), kwargs))
-                if isinstance(query, BaseException):
-                    raise query
-                return query
-            return bd_side(argv, **kwargs)
+        def gsd(argv, **kwargs):
+            if "verification.status" not in argv:
+                return real(argv, **kwargs)
+            node_calls.append((list(argv), kwargs))
+            if isinstance(query, BaseException):
+                raise query
+            return query
 
         out = io.StringIO()
         with mock.patch.object(sync, "bd_available", return_value=True), \
              mock.patch.object(sync, "regenerate_beads_md", return_value=0), \
-             mock.patch("subprocess.run", side_effect=side), \
+             mock.patch.object(sync, "_run_gsd_tools", side_effect=gsd), \
+             mock.patch("subprocess.run", side_effect=bd_side), \
              contextlib.redirect_stdout(out):
             rc = sync.close_phase_epic(str(phase_dir))
         self.assertEqual(rc, 0)
@@ -11723,29 +11725,30 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
         for token in ("stale", "gaps_found", "human_needed", "missing", "unknown"):
             with self.subTest(token=token):
                 _, phase_dir = self._ws()
-                closes, nodes, out = self._fresh_run(phase_dir, _completed(0, stdout=token + "\n"))
+                closes, nodes, out = self._fresh_run(phase_dir, _completed(0, stdout=json.dumps({"status": token})))
                 self.assertEqual(closes, [])
                 self.assertIn(f"gsd-core reports verification {token}", out)
                 self.assertEqual(len(nodes), 1)
 
     def test_fresh_verification_closes_and_query_is_hardened(self):
         _, phase_dir = self._ws()
-        closes, nodes, _ = self._fresh_run(phase_dir, _completed(0, stdout="passed\n"))
+        closes, nodes, _ = self._fresh_run(phase_dir, _completed(0, stdout='{"status": "passed"}'))
         self.assertEqual(len(closes), 1)
         argv, kwargs = nodes[0]
         self.assertEqual(argv[0], "node")
         self.assertTrue(argv[1].endswith("gsd-tools.cjs"))
         self.assertEqual(
-            argv[2:], ["query", "verification.status", str(phase_dir), "--pick", "status"]
+            argv[2:], ["query", "verification.status", str(phase_dir.resolve())]
         )
         self.assertIsNotNone(kwargs.get("timeout"))
         self.assertFalse(kwargs.get("shell", False))
 
     def test_unavailable_or_unusable_query_falls_back_to_frontmatter(self):
         cases = {
-            "garbage": _completed(0, stdout="rm -rf / passed\n"),
+            "garbage": _completed(0, stdout='{"status": "rm -rf / passed"}'),
+            "not a dict": _completed(0, stdout='["passed"]'),
             "empty": _completed(0, stdout=""),
-            "nonzero": _completed(1, stdout="stale\n", stderr="boom"),
+            "nonzero": _completed(1, stdout='{"status": "stale"}', stderr="boom"),
             "timeout": subprocess.TimeoutExpired(["node"], 1),
             "oserror": OSError("no node"),
         }
@@ -11757,7 +11760,7 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
 
     def test_stale_query_not_asked_when_frontmatter_not_passed(self):
         _, phase_dir = self._ws(status="gaps_found")
-        closes, nodes, _ = self._fresh_run(phase_dir, _completed(0, stdout="passed\n"))
+        closes, nodes, _ = self._fresh_run(phase_dir, _completed(0, stdout='{"status": "passed"}'))
         self.assertEqual((closes, nodes), ([], []))
 
     # -- BEADS.md refresh after the close -------------------------------
