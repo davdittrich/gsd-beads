@@ -2446,7 +2446,8 @@ def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset()):
     """Return (diverged_count, task_status_by_id) (B10/D-04): a row whose id
     is a key in ordinal_map (i.e. a synced task) is diverged when its `bd`
     closed-ness disagrees with task-completion state in either direction. A
-    row absent from ordinal_map (no linked task) is skipped entirely -- not
+    synced task with no row (deleted or reparented) is diverged too: status
+    `missing`. A row absent from ordinal_map (no linked task) is skipped entirely -- not
     counted, not present in task_status_by_id. A task of a `superseded` plan
     id is never complete and a human closes it: status `superseded`, never
     diverged."""
@@ -2462,6 +2463,10 @@ def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset()):
         task_done = issue_id in completed_ids
         task_status_by_id[issue_id] = "done" if task_done else "incomplete"
         if (row.get("status") == "closed") != task_done:
+            diverged_count += 1
+    for issue_id, plan_id in ordinal_map.items():
+        if issue_id not in task_status_by_id and plan_id not in superseded:
+            task_status_by_id[issue_id] = "missing"
             diverged_count += 1
     return diverged_count, task_status_by_id
 
@@ -4271,6 +4276,8 @@ def render_status_mapping(phase_dir_arg, ws=None):
                 for task in tasks:
                     if not task["beads_id"]:
                         task_side_orphans.append((plan_path.name, task["name"]))
+                    elif task_status_by_id.get(task["beads_id"]) == "missing":
+                        task_side_orphans.append((plan_path.name, f"{task['name']} ({task['beads_id']} missing from bd)"))
         except (OSError, UnicodeDecodeError):
             continue
 

@@ -7002,12 +7002,18 @@ class TestDivergence(unittest.TestCase):
         mock_run.side_effect = _make_beads_md_bd_side_effect("[]\n")
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = _write_wave_workspace(
-                Path(tmp), [("01-07", _regen_two_task_plan_text(), True)]
+                Path(tmp), [("01-07", _unbound_two_task_plan_text(), True)]
             )
             sync.regenerate_beads_md(str(phase_dir))
             text = (phase_dir / "01-BEADS.md").read_text(encoding="utf-8")
 
         self.assertIn("diverged: 0", text)
+
+
+def _unbound_two_task_plan_text():
+    """`_regen_two_task_plan_text` with no task synced, so an epic with no
+    rows is clean."""
+    return re.sub(r"\n *<beads-id>[^<]*</beads-id>", "", _regen_two_task_plan_text())
 
 
 def _write_ship_override_workspace(tmp_path, beads_md_text=None):
@@ -7353,7 +7359,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             )
             phase_dir = Path(tmp) / ".planning" / "workstreams" / "w" / "phases" / "03-enforcement"
             phase_dir.mkdir(parents=True)
-            (phase_dir / "03-01-PLAN.md").write_text(_regen_two_task_plan_text(), encoding="utf-8")
+            (phase_dir / "03-01-PLAN.md").write_text(_unbound_two_task_plan_text(), encoding="utf-8")
             path = _stub_bd_path(Path(tmp))
             outcomes = []
             for beads_md in (None, self._beads_md_text(blocking_open=0, diverged=0)):
@@ -7393,7 +7399,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             ws_config.write_text('{"beads": {"enabled": true}}', encoding="utf-8")
             phase_dir = ws_config.parent / "phases" / "03-enforcement"
             phase_dir.mkdir(parents=True)
-            (phase_dir / "03-01-PLAN.md").write_text(_regen_two_task_plan_text(), encoding="utf-8")
+            (phase_dir / "03-01-PLAN.md").write_text(_unbound_two_task_plan_text(), encoding="utf-8")
             tools = self._installed_project(root)
             hooks = json.loads(tools("loop", "render-hooks", "ship:pre", "--ws", "w", "--raw"))["activeHooks"]
             (predicate,) = [h["check"]["predicate"] for h in hooks if h.get("capId") == "beads" and h.get("kind") == "gate"]
@@ -7922,6 +7928,20 @@ class TestOnDemandStatus(unittest.TestCase):
         out = captured.getvalue()
         self.assertIn("## Plan tasks with no bd issue", out)
         self.assertIn("01-09-PLAN.md: Task 2: Status thing 2", out)
+
+    @mock.patch("subprocess.run")
+    def test_bound_task_missing_from_bd_is_named(self, mock_run):
+        mock_run.side_effect = _make_beads_md_bd_side_effect("[]")
+        with tempfile.TemporaryDirectory() as tmp:
+            _, phase_dir = _write_status_workspace(
+                Path(tmp), "01-substrate", [("01-09", _status_mixed_task_plan_text())]
+            )
+            captured = io.StringIO()
+            with contextlib.redirect_stdout(captured):
+                self.assertEqual(sync.render_status_mapping(str(phase_dir)), 0)
+
+        self.assertIn("01-09-PLAN.md: Task 1: Status thing 1 (status-epic.1 missing from bd)",
+                      captured.getvalue().split("## Plan tasks with no bd issue", 1)[1])
 
     @mock.patch("subprocess.run")
     def test_status_command_accepts_a_phase_number(self, mock_run):
@@ -12359,7 +12379,7 @@ class TestShipGate(unittest.TestCase):
     other outcome blocks. Only a disabled project or a phase the user listed in
     `beads.legacy_phases` may pass without BEADS.md."""
 
-    def _run(self, beads_md=None, config=None, arg=None, live=None, plan=None):
+    def _run(self, beads_md=None, config=None, arg=None, live=None, plan=None, summary=None):
         """`arg` is a phase token resolved from the project root (the shape
         the manifest gate passes); default is the absolute phase dir. `live` is
         the `bd list` result (default: no rows)."""
@@ -12370,6 +12390,8 @@ class TestShipGate(unittest.TestCase):
                     json.dumps({"beads": config}), encoding="utf-8"
                 )
             (phase_dir / "01-01-PLAN.md").write_text(plan or _regen_two_task_plan_text(), encoding="utf-8")
+            if summary is not None:
+                (phase_dir / "01-01-SUMMARY.md").write_text(summary, encoding="utf-8")
             (Path(tmp) / ".planning" / "STATE.md").write_text("### Blockers/Concerns\n", encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             before = _tree(Path(tmp))
@@ -12420,7 +12442,14 @@ class TestShipGate(unittest.TestCase):
 
     def test_zero_counts_pass(self):
         text = _ship_override_beads_md_text(blocking_open=0, diverged=0)
-        self.assertEqual(self._run(text)[0], 0)
+        live = _completed(0, stdout='[{"id": "regen-epic.1", "status": "closed"}, {"id": "regen-epic.2", "status": "closed"}]')
+        self.assertEqual(self._run(text, live=live, summary="---\nstatus: complete\n---\n")[0], 0)
+
+    def test_bound_task_absent_from_bd_blocks(self):
+        """gsd-beads-i7e7.66: a deleted or reparented bound issue is divergence."""
+        code, err = self._run(_ship_override_beads_md_text(blocking_open=0, diverged=0))
+        self.assertEqual(code, 1)
+        self.assertIn("diverged=2", err)
 
     def test_non_zero_or_unknown_counts_block(self):
         for blocking_open, diverged in ((2, 0), (0, 1), ("unknown", 0), (0, "unknown")):
