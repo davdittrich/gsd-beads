@@ -64,7 +64,7 @@ jobs:
           # API's targetCommitish is useless here (the tag already exists, so it reads
           # "main"), hence the commit is recorded in the notes at create time.
           if EXISTING="$(gh release view "$RELEASE_TAG" --json body --jq .body 2>/dev/null)"; then
-            if printf "%s" "$EXISTING" | grep -qF "Release commit: $GITHUB_SHA"; then
+            if grep -qF "Release commit: $GITHUB_SHA" <<<"$EXISTING"; then
               gh release upload "$RELEASE_TAG" gsd-beads.zip --clobber
               exit 0
             fi
