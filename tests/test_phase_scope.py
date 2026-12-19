@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -112,6 +113,15 @@ class TestPhaseScope(unittest.TestCase):
         phase = self.phase("phases/03-x")
         rc, _ = self.run_main("ship-gate", str(phase), env=self.only_install_at(".claude"))
         self.assertEqual(rc, 0)
+
+    def test_homes_match_installed_preamble(self):
+        text = (GSD_TOOLS.parent.parent / "workflows" / "ship.md").read_text(encoding="utf-8")
+        homes = re.search(r"_gsd_homes\(\) \{ set -- (.*?); for _h", text).group(1)
+        env = {"HOME": "/h", "PATH": os.environ["PATH"]}
+        out = subprocess.run(["bash", "-c", f'set -- {homes}; printf "%s\\n" "$@"'],
+                             env=env, capture_output=True, text=True, check=True).stdout
+        with mock.patch.dict(os.environ, env, clear=True):
+            self.assertEqual([str(h) for h in sync._gsd_homes()], out.splitlines())
 
     def test_locator_starts_at_git_toplevel(self):
         phase = self.phase("phases/03-x")
