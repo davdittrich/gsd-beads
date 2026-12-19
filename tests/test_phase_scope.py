@@ -40,12 +40,12 @@ class TestPhaseScope(unittest.TestCase):
         path.mkdir(parents=True)
         return path
 
-    def run_main(self, *argv, env=None, cwd=None):
+    def run_main(self, *argv, env=None, cwd=None, bd=False):
         out = io.StringIO()
         prev = Path.cwd()
         os.chdir(cwd or self.root)
         try:
-            with mock.patch.object(sync, "bd_available", return_value=False), \
+            with mock.patch.object(sync, "bd_available", return_value=bd), \
                  mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
                 rc = sync.main(list(argv))
         finally:
@@ -138,17 +138,54 @@ class TestPhaseScope(unittest.TestCase):
         self.write("config.json", json.dumps({"beads": {"legacy_phases": ["99"]}}))
         self.write("workstreams/w/config.json", json.dumps({"beads": {"legacy_phases": ["03"]}}))
         phase = self.phase("workstreams/w/phases/03-x")
-        rc, out = self.run_main("ship-override", str(phase))
+        rc, out = self.run_main("ship-check", str(phase))
         self.assertEqual((rc, out), (0, ""))
 
     def test_ship_recheck_reads_ws_ship_gate(self):
         self.write("workstreams/w/config.json", json.dumps({"beads": {"ship_gate": False}}))
         phase = self.phase("workstreams/w/phases/03-x")
-        _, out = self.run_main("ship-override", str(phase))
-        self.assertNotIn("SHIP BLOCKED", out)
-        self.assertIn("ship-override: BEADS.md missing or incomplete", out)
-        _, out = self.run_main("ship-override", str(self.phase("phases/03-y")))
+        _, out = self.run_main("ship-check", str(phase))
+        self.assertNotIn("SHIP BLOCKED: beads reports", out)
+        self.assertIn("SHIP BLOCKED: bypass not recorded", out)  # no git repo to amend
+        _, out = self.run_main("ship-check", str(self.phase("phases/03-y")))
         self.assertIn("SHIP BLOCKED: beads reports blocking_open=unknown diverged=unknown", out)
+
+    def test_ship_check_unresolved_phase_blocks(self):
+        self.phase("phases/03-x")
+        rc, out = self.run_main("ship-check", "9")
+        self.assertEqual(rc, 1)
+        self.assertIn("SHIP BLOCKED", out)
+
+    def test_ship_check_bd_timeout_blocks_or_records_unknown(self):
+        phase = self.phase("phases/03-x")
+        (phase / "03-01-PLAN.md").write_text(
+            "---\nphase: 03-x\nplan: 01\nbeads_epic: ep-1\n---\n\n<tasks>\n</tasks>\n", encoding="utf-8")
+        stale = ("---\nphase: 03-x\nepic: ep-1\nopen: 0\nclosed: 0\nblocking_open: 0\ndiverged: 0\n"
+                 'generated_from: "bd list"\ngenerated_at: 2026-01-01T00:00:00Z\n---\n')
+
+        def run_bd(argv, timeout=None):
+            if argv[:2] == ["bd", "list"]:
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        def check():
+            (phase / "03-BEADS.md").write_text(stale, encoding="utf-8")
+            with mock.patch.object(sync, "run_bd", side_effect=run_bd):
+                return self.run_main("ship-check", str(phase), bd=True)
+
+        rc, out = check()
+        self.assertEqual(rc, 1)
+        self.assertIn("SHIP BLOCKED: beads reports blocking_open=unknown diverged=unknown", out)
+        git = ["git", "-C", str(self.root)]
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        subprocess.run(git + ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run(git + ["config", "user.name", "t"], check=True)
+        subprocess.run(git + ["config", "user.email", "t@t"], check=True)
+        self.write("config.json", json.dumps({"beads": {"ship_gate": False}}))
+        rc, out = check()
+        self.assertEqual(rc, 0, out)
+        body = subprocess.run(git + ["log", "-1", "--format=%B"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("blocking_open=unknown, diverged=unknown", body)
 
     def test_status_without_arg_prints_usage(self):
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):

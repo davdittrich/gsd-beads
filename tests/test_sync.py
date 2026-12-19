@@ -9081,7 +9081,7 @@ fi"""
         ("beads-status:wave-status", "beads-status/SKILL.md", ("wave-status-block <phase directory> <plan id> [<plan id> ...]",)),
         ("beads-status:regenerate", "beads-status/SKILL.md", ("regenerate-beads-md <phase directory>",)),
         ("beads-close:close-phase-epic", "beads-close/SKILL.md", ("close-phase-epic <phase directory>", "reconcile-report <phase directory>")),
-        ("beads-status:ship-override", "beads-status/SKILL.md", ("ship-override <phase directory>",)),
+        ("beads-status:ship-check", "beads-status/SKILL.md", ("ship-check <phase directory>",)),
         ("beads-status:status", "beads-status/SKILL.md", ("status <phase directory>",)),
         ("beads-status:reconcile", "beads-status/SKILL.md", ("reconcile-stale-closed <phase directory>",)),
     )
@@ -9335,7 +9335,7 @@ fi"""
                 ("wave-status-block", phase, "01", "02"),
                 ("reconcile-stale-closed", phase),
                 ("regenerate-beads-md", phase),
-                ("ship-override", phase),
+                ("ship-check", phase),
                 ("status", phase),
                 ("status",),
                 ("close-wave", phase, "01", "02"),
@@ -11583,7 +11583,7 @@ class TestShipPreLiveRecheck(unittest.TestCase):
 
     def test_step_reads_config_only_through_sync_py(self):
         section = self._step_2c()
-        self.assertIn("ship-override <phase directory>", section)
+        self.assertIn("ship-check <phase directory>", section)
         self.assertNotIn("gsd_run", section)
         self.assertNotIn("config-get", section)
 
@@ -11592,16 +11592,20 @@ class TestShipPreLiveRecheck(unittest.TestCase):
         for text in ("SHIP BLOCKED", "unknown", "do not push"):
             self.assertIn(text, section)
 
-    def _recheck(self, fields, ship_gate=True):
+    def _recheck(self, fields, ship_gate=True, override_rc=0):
         phase = mock.Mock(padded="01", config=lambda key, default: {"legacy_phases": [], "ship_gate": ship_gate}[key])
         out = io.StringIO()
-        with mock.patch.object(sync, "_verb_phase", return_value=phase), \
+        with mock.patch.object(sync, "_ship_phase", return_value=phase), \
              mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen, \
              mock.patch.object(sync, "_read_beads_md_frontmatter", return_value=fields), \
-             mock.patch.object(sync, "ship_override", return_value=0) as override, \
+             mock.patch.object(sync, "ship_override", return_value=override_rc) as override, \
              contextlib.redirect_stdout(out):
             rc = sync.ship_recheck("01")
         regen.assert_called_once_with(phase)
+        if override.called:
+            self.assertEqual(override.call_args, mock.call(
+                phase, fields={"epic": fields.get("epic", ""), "blocking_open": fields.get("blocking_open", "unknown"),
+                               "diverged": fields.get("diverged", "unknown")}))
         return rc, out.getvalue(), override.call_count
 
     def test_recheck_is_silent_on_fresh_zero_counts(self):
@@ -11612,6 +11616,49 @@ class TestShipPreLiveRecheck(unittest.TestCase):
         self.assertEqual((rc, overrides), (1, 0))
         self.assertIn("SHIP BLOCKED: beads reports blocking_open=2 diverged=0", out)
         self.assertEqual(self._recheck({"blocking_open": "2"}, ship_gate=False), (0, "", 1))
+
+    def test_unrecorded_bypass_blocks(self):
+        rc, out, _ = self._recheck({"blocking_open": "2"}, ship_gate=False, override_rc=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("SHIP BLOCKED: bypass not recorded", out)
+
+    def test_pushed_head_bypass_blocks(self):
+        phase = mock.Mock(spec=sync.Phase, padded="01", root=Path("/nonexistent"),
+                          config=lambda key, default: {"legacy_phases": [], "ship_gate": False}[key])
+        out = io.StringIO()
+        with mock.patch.object(sync, "_ship_phase", return_value=phase), \
+             mock.patch.object(sync, "regenerate_beads_md", return_value=0), \
+             mock.patch.object(sync, "_read_beads_md_frontmatter", return_value={"blocking_open": "2"}), \
+             mock.patch.object(sync, "_head_already_pushed", return_value=True), \
+             mock.patch.object(sync, "bd_available", return_value=False), \
+             contextlib.redirect_stdout(out):
+            rc = sync.ship_recheck("01")
+        self.assertEqual(rc, 1)
+        self.assertIn("sync.py ship-override <phase>", out.getvalue())
+        self.assertIn("SHIP BLOCKED: bypass not recorded", out.getvalue())
+
+    def test_cli_verbs(self):
+        for verb, target in (("ship-check", "ship_recheck"), ("ship-override", "ship_override")):
+            with self.subTest(verb=verb), mock.patch.object(sync, target, return_value=7) as fn:
+                self.assertEqual(sync.main([verb, "01", "--ws", "w"]), 7)
+                fn.assert_called_once_with("01", "w")
+
+    def test_cli_ship_override_records_with_gate_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = Path(tmp).resolve()
+            phase_dir = _write_ship_override_workspace(repo, _ship_override_beads_md_text())
+            (repo / ".planning" / "config.json").write_text('{"beads": {"ship_gate": false}}', encoding="utf-8")
+            git = ["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@t"]
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+            subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@t"], check=True)
+            out = io.StringIO()
+            with mock.patch.object(sync, "bd_available", return_value=False), contextlib.redirect_stdout(out):
+                rc = sync.main(["ship-override", str(phase_dir)])
+            body = subprocess.run(git + ["log", "-1", "--format=%B"], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("Beads-Override: ship_gate bypassed, blocking_open=2, diverged=1", body)
 
 
 class TestPhaseArgResolution(unittest.TestCase):
@@ -12143,6 +12190,22 @@ class TestPhaseSkillInputs(unittest.TestCase):
                 text = (Path(__file__).resolve().parents[1] / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
                 self.assertIn(self.PHASE_SOURCE, text)
                 self.assertNotIn(".planning/config.json", text)
+
+    def test_ship_and_report_text_matches_code(self):
+        root = Path(__file__).resolve().parents[1]
+        status = (root / "skills" / "beads-status" / "SKILL.md").read_text(encoding="utf-8")
+        step_2c = status[status.index("## Step 2c"):status.index("## Step 2e")]
+        step_3 = status[status.index("## Step 3"):]
+        prime = (root / ".agents" / "skills" / "beads" / "PRIME.md").read_text(encoding="utf-8")
+        readme = (root / "README.md").read_text(encoding="utf-8")
+        self.assertNotIn("is false: then do not push", step_2c)
+        self.assertIn("ship-check <phase directory>", step_2c)
+        self.assertNotIn("one-line summary", step_3)
+        self.assertIn("closes nothing", step_3)
+        self.assertNotIn("not live", prime)
+        self.assertNotIn(".planning/config.json's", prime)
+        for doc in (readme, prime):  # one gate definition: both name the live bd count
+            self.assertIn("read-only live `bd` count", doc)
 
 
 if __name__ == "__main__":

@@ -50,7 +50,7 @@
     "beads.ship_gate": {
       "type": "boolean",
       "default": true,
-      "description": "When true, ship:pre blocks when blocking_open or diverged is not 0 (unknown counts) in BEADS.md."
+      "description": "When true, ship:pre blocks when blocking_open or diverged is not 0 (unknown counts) in BEADS.md or in a live bd count."
     },
     "beads.epic_per": {
       "type": "enum",

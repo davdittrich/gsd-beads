@@ -93,15 +93,18 @@ if [ ! -f "$SYNC_PY" ]; then
   echo "gsd-beads: sync.py not found in global or plugin roots" >&2
   exit 1
 fi
-python3 -I "$SYNC_PY" ship-override <phase directory>
+python3 -I "$SYNC_PY" ship-check <phase directory>
 ```
 
 It reads `beads.legacy_phases` and `beads.ship_gate` in the phase's own scope and regenerates
-`BEADS.md`. It prints nothing for a legacy phase or when `blocking_open` and `diverged` are both
-`0`. A nonzero or `unknown` count (a missing `BEADS.md` counts as `unknown`) prints
-`SHIP BLOCKED: ...` unless `beads.ship_gate` is `false`: then do not push or create a PR, and stop.
-If HEAD is already pushed, the notice is advisory. With `beads.ship_gate` `false` it records the
-bypass instead. Report its stdout (the Git trailer, and the bd comment outcome or skip notice).
+`BEADS.md`. A nonzero or `unknown` count blocks; a missing `BEADS.md` counts as `unknown`.
+
+- If it exits 0 and prints nothing, continue.
+- If it prints `SHIP BLOCKED` or exits non-zero, do not push or create a PR, and stop.
+- If `beads.ship_gate` is `false` and a count is not `0`, it records the bypass: report its stdout
+  (the Git trailer line, and the bd comment outcome or skip notice).
+
+If HEAD is already pushed, the notice is advisory.
 
 ## Step 2e -- bare invocation: on-demand status
 
@@ -179,5 +182,5 @@ a newly filed follow-up cannot close it. A listed id may be any open bd issue, n
 
 ## Step 3 -- Report
 
-Print the one-line summary `sync.py` printed: `Closed <n> issue(s) across <m> plan(s) ...`, or
-the skip notice (`bd unavailable -- sync skipped`, or ``beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init` ``).
+Report every line `sync.py` printed: the `Closed <n> issue(s) across <m> plan(s) ...` summary,
+each `<plan> closes nothing: <why>` line, the `BEADS.md` refresh note, or the skip notice (`bd unavailable -- sync skipped`, or ``beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init` ``).

@@ -33,12 +33,12 @@ Eight `capability.json` lifecycle steps dispatch bd integration automatically �
 | `execute:wave:post` | `gsd-beads-status` | Closes the bd issues of completed plans. |
 | `verify:post` | `gsd-beads-status` | Regenerates `BEADS.md` only (closes nothing) — no wave/plan context, no task closes. |
 | `verify:post` | `gsd-beads-close` | Runs `close-phase-epic`, then `reconcile-report <phase directory>`: a read-only list of non-closed tickets that `BEADS-RECALL.md` matched or that are epic children no plan task names. It closes only where `VERIFICATION.md` already exists (verify-work, autonomous) and does nothing in execute-phase, where gsd-core dispatches `verify:post` before the verifier writes it. `--after-fingerprint` skips steps whose produced file exists (the status step produces `BEADS.md`); produces `[]` never skips. |
-| `ship:pre` | `gsd-beads-status` | Records a `ship_override` if the ship gate was bypassed with open/diverged issues |
+| `ship:pre` | `gsd-beads-status` | Regenerates `BEADS.md`; blocks on nonzero or `unknown` counts, or records the bypass (`ship_override`) when `beads.ship_gate` is `false`. |
 | `ship:pre` | `gsd-beads-close` | Runs `close-phase-epic`, then `reconcile-report` (the list also covers findings filed by code review, gap closure and the verifier), once no gate blocks and `VERIFICATION.md` is final. Close conditions: see the `beads-close` skill. |
 
 ## Ship gate
 
-`beads.ship_gate` (default `true`) blocks `ship:pre` when `BEADS.md`'s frontmatter shows `blocking_open` or `diverged` not `0` (`unknown`, written when `bd` is down, counts). `blocking_open` is the count of children of the epic recorded as `beads_epic` in the phase's plans whose status is not `closed`, whatever their edge types. This section is its single definition. The gate reads the `BEADS.md` snapshot that `verify:post` wrote, not live `bd`: a `bd` change made after the last `BEADS.md` regeneration (normally `verify:post`) reaches the gate only once a step regenerates it again (gsd-core orders the two points; that ordering is upstream). Disable via `.planning/config.json`'s `beads.ship_gate: false` — a bypass under that setting gets recorded as a `ship_override` (git trailer + bd comment) rather than silently ignored.
+`beads.ship_gate` (default `true`) blocks `ship:pre` when `BEADS.md`'s frontmatter shows `blocking_open` or `diverged` not `0` (`unknown`, written when `bd` is down, counts). `blocking_open` is the count of children of the epic recorded as `beads_epic` in the phase's plans whose status is not `closed`, whatever their edge types. This section is its single definition. The gate reads `BEADS.md` and a read-only live `bd` count; both must be `0`. `sync.py` reads config in the phase's scope (root, workstream or `GSD_PROJECT`). Disable via `beads.ship_gate: false` — a bypass under that setting gets recorded as a `ship_override` (git trailer + bd comment) rather than silently ignored.
 
 ## Failure mode
 

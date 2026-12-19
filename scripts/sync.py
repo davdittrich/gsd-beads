@@ -4388,15 +4388,13 @@ def ship_gate(phase_dir_arg, ws=None):
     nothing). Everything else, including an
     unreadable config, blocks: an epic-less phase that is not listed may be a
     failed plan:post sync, so absence is never taken as "never had beads"."""
-    _gsd.cache_clear()
-    _gsd_tools_argv.cache_clear()
     try:
-        phase = resolve_phase(phase_dir_arg, ws)
-        if not read_beads_enabled(phase) or _legacy(phase):
-            return 0
+        phase = _ship_phase(phase_dir_arg, ws)
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"ship-gate: phase or config not resolved ({_sanitize_notice_value(exc)})", file=sys.stderr)
         return 1
+    if phase is None:
+        return 0
     try:
         fields = _read_beads_md_frontmatter(phase, "ship-gate", sys.stderr)
     except (OSError, UnicodeDecodeError) as exc:
@@ -4426,29 +4424,46 @@ def _legacy(phase):
     return phase.padded in phase.config("legacy_phases", [])
 
 
+def _ship_phase(arg, ws=None):
+    """Entry of the ship:pre verbs: a fresh gsd-tools memo, then the Phase
+    for `arg`, or None when beads.enabled is false or the phase is legacy.
+    Any resolve or config error raises: both verbs fail closed on it."""
+    _gsd.cache_clear()
+    _gsd_tools_argv.cache_clear()
+    phase = resolve_phase(arg, ws)
+    return phase if read_beads_enabled(phase) and not _legacy(phase) else None
+
+
 def ship_recheck(phase_dir_arg, ws=None):
-    """ship:pre after the gate (beads-status step 2c; CLI `ship-override`):
+    """ship:pre after the gate (beads-status step 2c; CLI `ship-check`):
     issues opened since the gate read BEADS.md are unseen, so regenerate it.
-    Silent for a legacy phase or counts of 0. Else, with `beads.ship_gate`
-    false, record the bypass (`ship_override`); otherwise print SHIP BLOCKED
-    and exit 1. Config is read in the phase's own scope."""
-    phase = _verb_phase(phase_dir_arg, "ship-override", ws)
-    if phase is None:
-        return 0
+    Silent when beads is disabled, for a legacy phase, or for counts of 0.
+    Else, with `beads.ship_gate` false, record the bypass (`ship_override`);
+    otherwise, or when the bypass is not recorded or the phase or config is
+    not resolved, print SHIP BLOCKED and exit 1. Config is read in the
+    phase's own scope."""
     try:
-        if _legacy(phase):
+        phase = _ship_phase(phase_dir_arg, ws)
+        if phase is None:
             return 0
         gate_on = phase.config("ship_gate", True) is not False
-    except ValueError as exc:
-        print(f"SHIP BLOCKED: beads config not resolved ({_sanitize_notice_value(exc)}). Do not push or create a PR.")
+    except (ValueError, OSError, RuntimeError) as exc:
+        print(f"SHIP BLOCKED: phase or beads config not resolved ({_sanitize_notice_value(exc)}). Do not push or create a PR.")
         return 1
-    regenerate_beads_md(phase)
-    fields = _read_beads_md_frontmatter(phase)
-    counts = {k: fields.get(k, "unknown") for k in ("blocking_open", "diverged")}
+    # A failed regeneration leaves the counts unknown, which blocks or is recorded.
+    try:
+        regenerate_beads_md(phase)
+        snap = _read_beads_md_frontmatter(phase)
+    except (ValueError, *_BD_CALL_ERRORS):
+        snap = {}
+    counts = {k: snap.get(k, "unknown") for k in ("blocking_open", "diverged")}
     if set(counts.values()) == {"0"}:
         return 0
     if not gate_on:
-        return ship_override(phase)
+        if ship_override(phase, fields={"epic": snap.get("epic", ""), **counts}) == 0:
+            return 0
+        print("SHIP BLOCKED: bypass not recorded (see above). Do not push or create a PR.")
+        return 1
     print(
         f"SHIP BLOCKED: beads reports blocking_open={_sanitize_notice_value(counts['blocking_open'])} "
         f"diverged={_sanitize_notice_value(counts['diverged'])} since the gate read BEADS.md. "
@@ -4477,17 +4492,20 @@ def _live_beads_problem(phase):
     return None
 
 
-def ship_override(phase_dir_arg, ws=None):
+def ship_override(phase_or_arg, ws=None, fields=None):
     """D-05: record a `beads.ship_gate=false` bypass. Always attempts a
     durable `git commit --amend --trailer` first (load-bearing, never
     skipped on bd's account); independently attempts a best-effort `bd
     comment` mirror on the phase epic (fail-open, B6 -- bd unavailable or
-    failing never changes the git half's outcome). Values come only from
-    BEADS.md's own generated frontmatter, never a fresh live bd query."""
-    phase = _verb_phase(phase_dir_arg, "ship-override", ws)
+    failing never changes the git half's outcome). Values come from
+    `fields` (ship_recheck's one snapshot: a re-read could see a stale file
+    when regeneration raised before its sentinel write), else from BEADS.md's
+    own generated frontmatter; never a fresh live bd query."""
+    phase = _verb_phase(phase_or_arg, "ship-override", ws)
     if phase is None:
         return 0
-    fields = _read_beads_md_frontmatter(phase)
+    if fields is None:
+        fields = _read_beads_md_frontmatter(phase)
     if "epic" not in fields or "blocking_open" not in fields or "diverged" not in fields:
         print("ship-override: BEADS.md missing or incomplete -- nothing recorded")
         return 1
@@ -4510,8 +4528,8 @@ def ship_override(phase_dir_arg, ws=None):
             "ship-override: HEAD is already contained in a remote-tracking ref -- "
             "refusing to amend, that would diverge local history from origin and "
             "break the next push. This happens on a ship retry after a prior run "
-            "already pushed. Record the override manually or re-run ship_override "
-            "before the branch is pushed."
+            "already pushed. Record the override manually or re-run "
+            "`sync.py ship-override <phase>` before the branch is pushed."
         )
         git_ok = False
     else:
@@ -4621,8 +4639,13 @@ def _main(argv):
     )
     wave_status_p.add_argument("plan_ids", nargs="+")
     sub.add_parser(
+        "ship-check",
+        help="ship:pre re-check: regenerate BEADS.md; nonzero or unknown counts block the ship, or with beads.ship_gate=false record the bypass",
+        parents=[phase_p],
+    )
+    sub.add_parser(
         "ship-override",
-        help="ship:pre re-check: regenerate BEADS.md; nonzero counts block the ship, or with beads.ship_gate=false record the bypass (git trailer, best-effort bd comment; D-05)",
+        help="Record a beads.ship_gate=false bypass from BEADS.md's counts (git trailer, best-effort bd comment; D-05)",
         parents=[phase_p],
     )
     sub.add_parser(
@@ -4675,7 +4698,8 @@ def _main(argv):
         "regenerate-beads-md": regenerate_beads_md,
         "close-phase-epic": close_phase_epic,
         "reconcile-report": reconcile_report,
-        "ship-override": ship_recheck,
+        "ship-check": ship_recheck,
+        "ship-override": ship_override,
         "ship-gate": ship_gate,
         "status": render_status_mapping,
     }[args.command]
