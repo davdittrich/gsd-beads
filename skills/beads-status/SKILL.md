@@ -183,4 +183,4 @@ a newly filed follow-up cannot close it. A listed id may be any open bd issue, n
 ## Step 3 -- Report
 
 Report every line `sync.py` printed: the `Closed <n> issue(s) across <m> plan(s) ...` summary,
-each `<plan> closes nothing: <why>` line, the `BEADS.md` refresh note, or the skip notice (`bd unavailable -- sync skipped`, or ``beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init` ``).
+each `<plan> closes nothing: <why>` line, the `BEADS.md` refresh failure note, or the skip notice (`bd unavailable -- sync skipped`, or ``beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init` ``).

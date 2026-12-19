@@ -6785,6 +6785,35 @@ class TestWaveStatusBlock(unittest.TestCase):
         self.assertIn("no synced issues for this wave", captured.getvalue())
 
 
+class TestRefreshIsSilentAsHelper(unittest.TestCase):
+    """gsd-beads-i7e7.52: only the CLI verb reports a BEADS.md refresh."""
+
+    def _run(self, call, rows="[]\n"):
+        out = io.StringIO()
+        with mock.patch("subprocess.run", side_effect=_make_beads_md_bd_side_effect(rows)), \
+             tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stdout(out):
+            plan_a = (FIXTURES_DIR / "plan-wave-a.md").read_text(encoding="utf-8")
+            phase_dir = _write_wave_workspace(Path(tmp), [("01-04", plan_a, True)])
+            rc = call(str(phase_dir))
+        return rc, out.getvalue()
+
+    def test_cli_verb_reports(self):
+        rc, out = self._run(lambda d: sync.main(["regenerate-beads-md", d]))
+        self.assertEqual(rc, 0)
+        self.assertIn("BEADS.md regenerated:", out)
+
+    def test_ship_check_prints_nothing_on_zero_counts(self):
+        self.assertEqual(self._run(sync.ship_recheck), (0, ""))
+
+    def test_wave_status_block_starts_the_output(self):
+        rows = json.dumps([{"id": "tracer-wave1.1", "title": "Do wave-a thing 1", "status": "open",
+                            "dependencies": []}])
+        rc, out = self._run(lambda d: sync.render_wave_status_block(d, ["01-04"]), rows)
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("<beads_status>"), out)
+        self.assertIn("tracer-wave1.1", out)
+
+
 def _write_regen_workspace_with_malformed_sibling(tmp, mock_run, has_summary):
     """Shared setup for TestPlanParseErrorDegradesInsteadOfCrashing: one
     well-formed completed plan (01-07) plus one malformed sibling (01-08, a

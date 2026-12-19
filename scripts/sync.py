@@ -3868,11 +3868,12 @@ def _count_beads(phase, epic_id, rows):
                        blocking_open, diverged_count, degraded_plans), None
 
 
-def regenerate_beads_md(phase_or_arg, ws=None):
+def regenerate_beads_md(phase_or_arg, ws=None, report=False):
     """B11/execute:wave:pre (read-only) and execute:wave:post (unchanged):
     always fully overwrite `{phase_dir}/{padded_phase}-BEADS.md` from a
     fresh `bd list --parent <epic>` query -- never read the existing file's
-    body to merge or preserve a prior hand edit."""
+    body to merge or preserve a prior hand edit. `report` (the CLI verb) prints
+    the refreshed counts; failure and skip notices print either way."""
     phase = _verb_phase(phase_or_arg, "regenerate-beads-md", ws)
     if phase is None:
         return 0
@@ -4017,7 +4018,8 @@ def regenerate_beads_md(phase_or_arg, ws=None):
 
     _atomic_write_text(out_path, frontmatter + body)
 
-    print(f"BEADS.md regenerated: {counts.open} open, {counts.closed} closed (epic {epic_id})")
+    if report:
+        print(f"BEADS.md regenerated: {counts.open} open, {counts.closed} closed (epic {epic_id})")
     return 0
 
 
@@ -4749,7 +4751,7 @@ def _main(argv):
     verb = {
         "reconcile-stale-closed": reconcile_stale_closed,
         "beads-recall": beads_recall,
-        "regenerate-beads-md": regenerate_beads_md,
+        "regenerate-beads-md": lambda p, w: regenerate_beads_md(p, w, report=True),
         "close-phase-epic": close_phase_epic,
         "reconcile-report": reconcile_report,
         "ship-check": ship_recheck,
