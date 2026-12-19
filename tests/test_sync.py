@@ -6814,6 +6814,25 @@ class TestRefreshIsSilentAsHelper(unittest.TestCase):
         self.assertIn("tracer-wave1.1", out)
 
 
+class TestPhaseArgumentParity(unittest.TestCase):
+    """gsd-beads-i7e7.53: every verb a skill calls on a phase takes the same
+    argument shape."""
+
+    def test_every_skill_verb_takes_auto_and_ws(self):
+        skills = Path(__file__).resolve().parents[1] / "skills"
+        verbs = {m for f in skills.glob("*/SKILL.md")
+                 for m in re.findall(r'"\$SYNC_PY" ([a-z-]+) <phase directory>', f.read_text(encoding="utf-8"))}
+        self.assertLessEqual({"create-issues", "close-phase-epic", "wave-status-block"}, verbs)
+        targets = ("sync_phase", "close_wave", "render_wave_status_block", "reconcile_stale_closed", "beads_recall",
+                   "regenerate_beads_md", "close_phase_epic", "reconcile_report", "ship_recheck", "ship_override",
+                   "ship_gate", "render_status_mapping", "_set_bd_root")
+        with mock.patch.multiple(sync, **{t: mock.Mock(return_value=0) for t in targets}):
+            for verb in sorted(verbs):
+                plan_ids = ["01-01"] if verb in ("close-wave", "wave-status-block") else []
+                with self.subTest(verb=verb), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(sync.main([verb, "01", *plan_ids, "--auto", "--ws", "w"]), 0)
+
+
 def _write_regen_workspace_with_malformed_sibling(tmp, mock_run, has_summary):
     """Shared setup for TestPlanParseErrorDegradesInsteadOfCrashing: one
     well-formed completed plan (01-07) plus one malformed sibling (01-08, a

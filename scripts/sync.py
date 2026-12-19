@@ -4652,6 +4652,7 @@ def _main(argv):
     )
     create_p.add_argument("plan_path", metavar="PLAN.md|phase-dir|phase-number")
     create_p.add_argument("--ws")
+    create_p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     resolver_p = sub.add_parser(
         "resolve-task-content",
         help="Resolve one Beads issue into gsd-core task content",
