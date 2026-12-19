@@ -4617,7 +4617,7 @@ def _write_wave_workspace(tmp_path, plans, with_state=False):
 
 def _make_close_wave_bd_side_effect():
     """A subprocess.run stand-in for close-wave tests: the bd_available probe
-    (`bd list --json -n 1`) always succeeds; `bd list --id ... --status ...`
+    (`bd list --json -n 1`) always succeeds; `bd list --id ...`
     answers only with ids not yet in the running `closed` set; `bd close`
     records every id it's given into that same set, so a second close_wave
     call over the same ids sees them as already closed (idempotency)."""
@@ -5599,7 +5599,7 @@ class TestFailOpen(unittest.TestCase):
 def _make_beads_recall_bd_side_effect(issues_json="[]\n"):
     """A subprocess.run stand-in for beads-recall tests: the bd_available
     probe (`bd list --json -n 1`) always succeeds; the D-04 open-issue scan
-    (`bd list --status ... --exclude-type epic --json -n 0`) answers with
+    (`bd list --all --exclude-type epic --json -n 0`) answers with
     issues_json. GH#11: the description fallback is in-process (no `bd`
     call) -- any `--desc-contains` invocation reaching here is a regression
     and falls through to the "unexpected" branch below."""
@@ -5607,7 +5607,7 @@ def _make_beads_recall_bd_side_effect(issues_json="[]\n"):
     def _side_effect(argv, **kwargs):
         if argv[:3] == ["bd", "list", "--json"]:
             return _completed(0, stdout="[]\n")
-        if argv[:3] == ["bd", "list", "--status"]:
+        if argv[:3] == ["bd", "list", "--all"]:
             return _completed(0, stdout=issues_json)
         return _completed(1, stderr=f"unexpected bd invocation: {argv}")
 
@@ -5927,7 +5927,7 @@ Fixture task carrying a <beads-id> and <files> for the reverse-lookup test.
                 def _side_effect(argv, **kwargs):
                     if argv[:3] == ["bd", "list", "--json"]:
                         return _completed(0, stdout="[]\n")
-                    if argv[:3] == ["bd", "list", "--status"]:
+                    if argv[:3] == ["bd", "list", "--all"]:
                         if isinstance(outcome, BaseException):
                             raise outcome
                         return outcome
@@ -5957,7 +5957,7 @@ Fixture task carrying a <beads-id> and <files> for the reverse-lookup test.
         def _side_effect(argv, **kwargs):
             if argv[:3] == ["bd", "list", "--json"]:
                 return _completed(0, stdout="[]\n")
-            if argv[:3] == ["bd", "list", "--status"]:
+            if argv[:3] == ["bd", "list", "--all"]:
                 return _completed(1, stderr="database is locked")
             return _completed(1, stderr=f"unexpected bd invocation: {argv}")
 
@@ -5982,7 +5982,7 @@ Fixture task carrying a <beads-id> and <files> for the reverse-lookup test.
         def _side_effect(argv, **kwargs):
             if argv[:3] == ["bd", "list", "--json"]:
                 return _completed(0, stdout="[]\n")
-            if argv[:3] == ["bd", "list", "--status"]:
+            if argv[:3] == ["bd", "list", "--all"]:
                 return _completed(1, stderr='bad thing: "quoted" and\nnewline')
             return _completed(1, stderr=f"unexpected bd invocation: {argv}")
 
@@ -10473,6 +10473,35 @@ class TestIdLookupsSeeHiddenBeads(unittest.TestCase):
     def test_one_argv_builder_owns_every_id_lookup(self):
         source = Path(sync.__file__).read_text(encoding="utf-8")
         self.assertEqual(source.count('"--id"'), 1)
+
+
+class TestOpenMeansNotClosed(unittest.TestCase):
+    """gsd-beads-i7e7.78: bd's default list and a status allow-list both drop
+    pinned and custom-status beads, so they read as closed."""
+
+    @unittest.skipUnless(_bd_on_path(), "bd binary not found on PATH")
+    def test_every_non_closed_status_is_open_and_pinned_is_never_closed(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sync, "_BD_CWD", tmp):
+            phase_dir = _write_recall_phase_workspace(Path(tmp))
+            for argv in (["init", "--prefix", "opn"], ["config", "set", "status.custom", "parked:frozen"]):
+                self.assertEqual(sync.run_bd(["bd", *argv]).returncode, 0)
+            ids = {}
+            for status in ("hooked", "parked", "pinned", "closed"):
+                ids[status] = sync.run_bd(["bd", "create", status, "--silent"]).stdout.strip()
+                result = sync.run_bd(["bd", "update", ids[status], "--status", status])
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                to_close = sync.filter_open_ids(list(ids.values()), None, None, owned=False)
+                self.assertEqual(sync.beads_recall(str(phase_dir)), 0)
+            text = (phase_dir / "02-BEADS-RECALL.md").read_text(encoding="utf-8")
+
+        self.assertEqual(to_close, [ids["hooked"], ids["parked"]])
+        self.assertIn(f"kept: {ids['pinned']} is pinned", out.getvalue())
+        for status in ("hooked", "parked", "pinned"):
+            self.assertIn(ids[status], text)
+        self.assertNotIn(ids["closed"], text)
 
 
 class TestStatusMappingParseError(unittest.TestCase):

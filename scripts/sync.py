@@ -30,7 +30,6 @@ BD_TIMEOUT = 15  # seconds; bounded timeout on every bd subprocess call
 GIT_TIMEOUT = 15  # seconds; bounded timeout on every git subprocess call (ship_override)
 NOTICE = "bd unavailable -- sync skipped"
 NOTICE_NO_WORKSPACE = "beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init`"
-BEADS_RECALL_STATUSES = "open,in_progress,blocked,deferred"
 # yyjh: marks every epic/task create so external tools can identify synced
 # issues without heuristics; hand-shaped todo migrations stay unlabelled.
 SYNC_LABEL = "gsd-sync"
@@ -1954,7 +1953,7 @@ def _open_key_rows(key, kind, title, parent=None):
         (
             r for r in rows
             if isinstance(r, dict) and r.get("issue_type") == kind and r.get("title") == title
-            and r.get("status") != "closed" and isinstance(r.get("id"), str)
+            and _is_open(r) and isinstance(r.get("id"), str)
             and r.get("parent", parent) == parent  # a row without the field: older bd
         ),
         key=lambda r: (str(r.get("created_at", "")), r["id"]),
@@ -2088,6 +2087,12 @@ def _epic_description(objective):
     return f"## Objective\n{objective}\n"
 
 
+def _is_open(row):
+    """Open means not closed. Never a `bd list --status` allow-list, and list
+    with `--all`: bd's default also hides pinned and custom-status beads."""
+    return row.get("status") != "closed"
+
+
 def _bd_list_by_id_argv(ids, *filters):
     """The one `bd list --id` argv. bd hides gate, infra and template rows even
     with `--id --all`, so a live bead would read as absent. `--include-infra`
@@ -2159,7 +2164,7 @@ def find_orphans(children, current_ids):
         c["id"]
         for c in children
         if c.get("id") not in current_ids
-        and c.get("status") != "closed"
+        and _is_open(c)
         and SYNC_LABEL in (c.get("labels") or [])
     ]
 
@@ -2595,30 +2600,24 @@ def filter_open_ids(ids, phase, epic_id, owned=True):
     line for manual repair. `owned=False` skips the ownership check: a
     `resolves_issues` marker is explicit intent to close any open issue.
 
-    One `bd list --id ... --status ...` query for the whole batch (never one
-    `bd show` per id) is the "explicit status filter" idempotency check: an
-    id bd no longer returns here is already closed, so a repeat close-wave
-    dispatch over an already-closed wave issues zero close calls (B5).
-    Raises BdTransientError when the query is not confirmed.
+    One batched `bd list --id` query, never one `bd show` per id: a closed id
+    drops out, so a repeat close-wave dispatch issues zero close calls (B5).
+    A pinned id is left out and named: `bd close` refuses it, and bd 1.2.2
+    then exits 0. Raises BdTransientError when the query is not confirmed, so
+    nothing is closed on an unconfirmed status.
     """
-    if not ids:
-        return []
-    result = run_bd(_bd_list_by_id_argv(ids, "--status", BEADS_RECALL_STATUSES))
-    rows = _checked_bd_list_rows(result)
-    if rows is None:
-        # Unconfirmed status is not "all open": closing on it could close
-        # issues bd never reported. Callers print the notice and close nothing.
-        raise BdTransientError(f"bd list status query failed: {result.stderr.strip()}")
-    # Review finding: every sibling row-reader in this file uses
-    # .get("id", "") for a malformed/missing key, never bare indexing.
     open_ids = set()
-    for row in rows:
+    for bead_id, row in _bd_rows_by_id(ids).items():
+        if not _is_open(row):
+            continue
         reason = phase.foreign(row, epic_id) if owned else None
         if reason:
-            print(f"refused: {_sanitize_notice_value(row.get('id', ''))} is not this phase's issue "
+            print(f"refused: {_sanitize_notice_value(bead_id)} is not this phase's issue "
                   f"({_sanitize_notice_value(reason, 200)}) -- repair the binding by hand")
+        elif row.get("status") == "pinned":
+            print(f"kept: {_sanitize_notice_value(bead_id)} is pinned -- unpin or close it by hand")
         else:
-            open_ids.add(row.get("id", ""))
+            open_ids.add(bead_id)
     return [i for i in ids if i in open_ids]
 
 
@@ -3237,9 +3236,10 @@ def _escape_table_cell(text, max_len=None):
 
 
 def _beads_recall_argv():
-    """The D-04 baseline open-issue scan: every open, non-epic issue, no
-    truncation (Pitfall 3 -- `-n 0` overrides the default 50-row limit)."""
-    return ["bd", "list", "--status", BEADS_RECALL_STATUSES, "--exclude-type", "epic", "--json", "-n", "0"]
+    """The D-04 baseline scan: every non-epic issue, no truncation (Pitfall 3
+    -- `-n 0` overrides the default 50-row limit); the caller keeps the open
+    ones (_is_open)."""
+    return ["bd", "list", "--all", "--exclude-type", "epic", "--json", "-n", "0"]
 
 
 def _render_issue_table(rows, include_matched_via):
@@ -3465,7 +3465,7 @@ def beads_recall(phase_dir_arg, ws=None):
                 if isinstance(rows, list) and (
                     not rows or any(isinstance(row, dict) for row in rows)
                 ):
-                    issues = [row for row in rows if isinstance(row, dict)]
+                    issues = [row for row in rows if isinstance(row, dict) and _is_open(row)]
                 else:
                     bd_error = f"bd list returned non-list JSON ({type(payload).__name__})"
         else:
@@ -3737,7 +3737,7 @@ def reconcile_report(phase_dir_arg, ws=None):
     lines = []
     for r in recalled + children:
         rid = _safe_row_id(r)
-        if rid is None or r.get("status") == "closed" or rid in seen:
+        if rid is None or not _is_open(r) or rid in seen:
             continue
         seen.add(rid)
         lines.append(
@@ -3856,7 +3856,7 @@ def _count_beads(phase, epic_id, rows):
         # phase's rows or counts (gsd-beads-cjbc.9). An open issue no plan of
         # any phase names belongs to no phase, so it blocks all of them.
         unmapped_open = sum(
-            1 for r in rows if r.get("id") not in known_ids and r.get("status") != "closed"
+            1 for r in rows if r.get("id") not in known_ids and _is_open(r)
         )
         rows = [r for r in rows if r.get("id") in ordinal_map]
     closed_count = sum(1 for r in rows if r.get("status") == "closed")
@@ -4183,7 +4183,7 @@ def close_phase_epic(phase_dir_arg, ws=None):
     if not rows:
         print(f"close-phase-epic: epic {epic_id} has no children -- left open")
         return 0
-    open_ids = [r.get("id") for r in rows if r.get("status") != "closed"]
+    open_ids = [r.get("id") for r in rows if _is_open(r)]
     if open_ids:
         safe = [i for i in open_ids if isinstance(i, str) and SAFE_BD_ID_RE.fullmatch(i)]
         print(
