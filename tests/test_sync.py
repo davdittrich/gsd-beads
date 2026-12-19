@@ -10429,6 +10429,27 @@ class TestBatchedSyncCalls(unittest.TestCase):
         self.assertFalse(any(c.args[0][:2] == ["bd", "create"] for c in mock_run.call_args_list))
 
 
+class TestIdLookupsSeeHiddenBeads(unittest.TestCase):
+    """gsd-beads-i7e7.76: `bd list` hides gate, infra and wisp beads even with
+    `--id --all`; reading one as absent passes the ship gate."""
+
+    @unittest.skipUnless(_bd_on_path(), "bd binary not found on PATH")
+    def test_hidden_beads_are_returned_by_id_lookups(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(sync, "_BD_CWD", tmp):
+            self.assertEqual(sync.run_bd(["bd", "init", "--prefix", "hid"]).returncode, 0)
+            ids = []
+            for extra in (["-t", "gate"], ["-t", "message"], ["--ephemeral"], ["--no-history"]):
+                result = sync.run_bd(["bd", "create", "hidden", "--silent", *extra])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                ids.append(result.stdout.strip())
+            self.assertEqual(sorted(sync._bd_rows_by_id(ids)), sorted(ids))
+            self.assertEqual(sorted(sync.filter_open_ids(ids, None, None, owned=False)), sorted(ids))
+
+    def test_one_argv_builder_owns_every_id_lookup(self):
+        source = Path(sync.__file__).read_text(encoding="utf-8")
+        self.assertEqual(source.count('"--id"'), 1)
+
+
 class TestStatusMappingParseError(unittest.TestCase):
     @mock.patch("subprocess.run")
     def test_unparseable_sibling_plan_degrades_without_traceback(self, mock_run):

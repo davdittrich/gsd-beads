@@ -2088,6 +2088,14 @@ def _epic_description(objective):
     return f"## Objective\n{objective}\n"
 
 
+def _bd_list_by_id_argv(ids, *filters):
+    """The one `bd list --id` argv. bd hides gate, infra and template rows even
+    with `--id --all`, so a live bead would read as absent. `--include-infra`
+    also returns wisps; bd 1.2.2 has no `--include-ephemeral`."""
+    return ["bd", "list", "--id", ",".join(ids), "--include-gates", "--include-infra",
+            "--include-templates", *filters, "--json", "-n", "0"]
+
+
 def _bd_rows_by_id(ids):
     """{id: row} for every id bd knows, from ONE `bd list --id a,b,c`. bd omits
     an unknown id and exits 0, so absence from a successful result is the same
@@ -2096,7 +2104,7 @@ def _bd_rows_by_id(ids):
     ids = list(dict.fromkeys(ids))
     if not ids:
         return {}
-    result = run_bd(["bd", "list", "--id", ",".join(ids), "--all", "-n", "0", "--json"])
+    result = run_bd(_bd_list_by_id_argv(ids, "--all"))
     rows = _checked_bd_list_rows(result)
     if rows is None:
         raise BdTransientError(
@@ -2595,19 +2603,7 @@ def filter_open_ids(ids, phase, epic_id, owned=True):
     """
     if not ids:
         return []
-    result = run_bd(
-        [
-            "bd",
-            "list",
-            "--id",
-            ",".join(ids),
-            "--status",
-            BEADS_RECALL_STATUSES,
-            "--json",
-            "-n",
-            "0",
-        ]
-    )
+    result = run_bd(_bd_list_by_id_argv(ids, "--status", BEADS_RECALL_STATUSES))
     rows = _checked_bd_list_rows(result)
     if rows is None:
         # Unconfirmed status is not "all open": closing on it could close
@@ -3725,7 +3721,7 @@ def reconcile_report(phase_dir_arg, ws=None):
     elif recalled_ids:
         try:
             rows = _checked_bd_list_rows(
-                run_bd(["bd", "list", "--id", ",".join(recalled_ids), "--all", "--json", "-n", "0"])
+                run_bd(_bd_list_by_id_argv(recalled_ids, "--all"))
             )
             if rows is None or not all(isinstance(r, dict) for r in rows):
                 raise ValueError("bd list --id failed")
