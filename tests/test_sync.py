@@ -94,6 +94,11 @@ def _tree(root):
     return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
 
 
+def _keep_gsd_core():
+    """Env that keeps a default ~/.claude install reachable when a test moves HOME."""
+    return {"CLAUDE_CONFIG_DIR": str(GSD_TOOLS.parents[2])}
+
+
 def _stub_bd_path(tmp):
     """PATH whose `bd` answers every query with no rows, for gsd-run gate subprocesses."""
     bin_dir = tmp / "stub-bin"
@@ -7275,7 +7280,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                         "--raw",
                     ],
                     capture_output=True, text=True, timeout=30,
-                    env={**os.environ, "GSD_HOME": str(home), "HOME": str(home), "PATH": path},
+                    env={**os.environ, **_keep_gsd_core(), "GSD_HOME": str(home), "HOME": str(home), "PATH": path},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 outcomes.append(json.loads(result.stdout)["block"])
@@ -7328,7 +7333,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                 shutil.copy2(src, bundle / entry)
         home = root / "home"
         shutil.copytree(bundle / "scripts", home / ".gsd" / "capabilities" / "beads" / "scripts")
-        env = {**os.environ, "HOME": str(home), "GSD_HOME": str(home), "PATH": _stub_bd_path(root)}
+        env = {**os.environ, **_keep_gsd_core(), "HOME": str(home), "GSD_HOME": str(home), "PATH": _stub_bd_path(root)}
 
         def tools(*args):
             result = subprocess.run(

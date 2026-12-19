@@ -117,6 +117,8 @@ class TestPhaseScope(unittest.TestCase):
     def test_homes_match_installed_preamble(self):
         text = (GSD_TOOLS.parent.parent / "workflows" / "ship.md").read_text(encoding="utf-8")
         homes = re.search(r"_gsd_homes\(\) \{ set -- (.*?); for _h", text).group(1)
+        # The installer rewrites this one default to its own config dir; restore the shipped value.
+        homes = re.sub(r"(\$\{CLAUDE_CONFIG_DIR:-)[^}]*", r"\1$HOME/.claude", homes)
         env = {"HOME": "/h", "PATH": os.environ["PATH"]}
         out = subprocess.run(["bash", "-c", f'set -- {homes}; printf "%s\\n" "$@"'],
                              env=env, capture_output=True, text=True, check=True).stdout
