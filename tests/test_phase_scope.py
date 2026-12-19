@@ -114,16 +114,45 @@ class TestPhaseScope(unittest.TestCase):
         rc, _ = self.run_main("ship-gate", str(phase), env=self.only_install_at(".claude"))
         self.assertEqual(rc, 0)
 
-    def test_homes_match_installed_preamble(self):
+    def test_locator_matches_installed_preamble(self):
+        """sync._gsd_tools_argv picks the gsd-tools the installed ship.md
+        preamble picks, at every candidate, as candidates disappear in turn."""
         text = (GSD_TOOLS.parent.parent / "workflows" / "ship.md").read_text(encoding="utf-8")
-        homes = re.search(r"_gsd_homes\(\) \{ set -- (.*?); for _h", text).group(1)
-        # The installer rewrites this one default to its own config dir; restore the shipped value.
-        homes = re.sub(r"(\$\{CLAUDE_CONFIG_DIR:-)[^}]*", r"\1$HOME/.claude", homes)
-        env = {"HOME": "/h", "PATH": os.environ["PATH"]}
-        out = subprocess.run(["bash", "-c", f'set -- {homes}; printf "%s\\n" "$@"'],
-                             env=env, capture_output=True, text=True, check=True).stdout
+        line = next(l for l in text.splitlines() if l.startswith("_GSD_SHIM_NAME="))
+        script = line[:line.index("GSD_IDENTITY_STATUS=")] + 'echo "$GSD_TOOLS"'
+        main, runtime, home = self.root / "main", self.root / "rt", self.root / "home"
+        git = ["git", "-C", str(main), "-c", "user.name=t", "-c", "user.email=t@t"]
+        subprocess.run(["git", "init", "-q", str(main)], check=True)
+        subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True)
+        subprocess.run(git + ["worktree", "add", "-q", str(runtime)], check=True)
+        # Every home variable set to its own path; CLAUDE_CONFIG_DIR explicitly,
+        # because the installer rewrites its default.
+        names = set(re.findall(r"\$\{([A-Z_]+):-", line)) - {"RUNTIME_DIR", "CLAUDE_ENV_FILE"}
+        env = {"HOME": str(home), "PATH": "/usr/bin:/bin", "RUNTIME_DIR": str(runtime),
+               **{n: str(self.root / "env" / n) for n in names}}
+        self.assertIn("CLAUDE_CONFIG_DIR", names)
+        homes = re.search(r"_gsd_homes\(\) \{ set -- (.*?); for _h", line).group(1)
+        listed = subprocess.run(["bash", "-c", f'set -- {homes}; printf "%s\\n" "$@"'],
+                                env=env, capture_output=True, text=True, check=True).stdout.splitlines()
+        bases = [base / sub for base in (runtime, main) for sub in ("", ".claude", ".codex")] + list(map(Path, listed))
+        for base in bases:
+            tools = base / "gsd-core" / "bin" / "gsd-tools.cjs"
+            tools.parent.mkdir(parents=True, exist_ok=True)
+            tools.touch()
+        rounds = 0
         with mock.patch.dict(os.environ, env, clear=True):
-            self.assertEqual([str(h) for h in sync._gsd_homes()], out.splitlines())
+            while True:
+                sync._gsd_tools_argv.cache_clear()
+                shell = subprocess.run(["bash", "-c", script], cwd=runtime, env=env, capture_output=True, text=True)
+                try:
+                    picked = sync._gsd_tools_argv(runtime)[-1]
+                except sync.GsdToolsError:
+                    self.assertNotEqual(shell.returncode, 0, shell.stdout)
+                    break
+                self.assertEqual(shell.stdout.strip(), picked)
+                Path(picked).unlink()
+                rounds += 1
+        self.assertEqual(rounds, len({str(b) for b in bases}))
 
     def test_locator_starts_at_git_toplevel(self):
         phase = self.phase("phases/03-x")
@@ -211,6 +240,17 @@ class TestPhaseScope(unittest.TestCase):
         rc, _ = self.run_main("beads-recall", str(phase))
         self.assertEqual(rc, 0)
         self.assertEqual([p.name for p in phase.iterdir()], ["04-BEADS-RECALL.md"])
+
+    def test_project_dir_resolves(self):
+        phase = self.phase("P/phases/03-x")
+        rc, _ = self.run_main("beads-recall", "3", env={"GSD_PROJECT": "P"})
+        self.assertEqual(rc, 0)
+        recall = phase / "03-BEADS-RECALL.md"
+        self.assertTrue(recall.is_file())
+        recall.unlink()
+        rc, _ = self.run_main("beads-recall", str(phase))
+        self.assertEqual(rc, 0)
+        self.assertTrue(recall.is_file())
 
     def test_project_workstream_dir_resolves(self):
         phase = self.phase("P/workstreams/W/phases/03-x")

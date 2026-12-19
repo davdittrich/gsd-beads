@@ -511,7 +511,10 @@ def _gsd_tools_argv(start):
         identity = ""
     if identity and identity.startswith('{"packageName":"@opengsd/gsd-core"') and identity.endswith("}"):
         return (found,)
-    raise GsdToolsError("gsd-tools not found")
+    raise GsdToolsError(
+        "gsd-tools not found: set CLAUDE_CONFIG_DIR or RUNTIME_DIR to the gsd-core install dir, "
+        "or put its bin/gsd_run on PATH"
+    )
 
 
 @functools.cache
@@ -2930,7 +2933,7 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
         _skip_bd_unavailable(phase.state_path, "beads-sync")
         return 0
 
-    plan_filename_stem = plan_path.stem  # e.g. "01-01-PLAN" -> ordinal "01-01"
+    plan_filename_stem = plan_path.stem  # display prefix only; identity is Phase.plan_key
     ordinal_prefix = "-".join(plan_filename_stem.split("-")[:2])
 
     # B6/D-08 covers not just bd-absent-at-probe-time but bd-failing mid-run
