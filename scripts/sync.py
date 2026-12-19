@@ -488,7 +488,9 @@ def _gsd_tools_argv(start):
     .codex/gsd-core/ under ${RUNTIME_DIR:-git toplevel of `start`, else
     `start`}, then under the main worktree, then each runtime home, then a
     `gsd_run` on PATH that proves its identity. Memoized until the next verb
-    entry (`_verb_phase`)."""
+    entry (`_verb_phase`).
+    Repo-local copies win on purpose: the calling workflow already runs them,
+    and another order could pick a different gsd-core version."""
     runtime = os.environ.get("RUNTIME_DIR") or _git_line(start, "rev-parse", "--show-toplevel") or start
 
     def bases():
