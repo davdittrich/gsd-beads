@@ -3741,6 +3741,19 @@ def _is_generated_beads_md(path):
     return bool(fm) and re.search(r"^generated_from:", fm.group(1), re.MULTILINE) is not None
 
 
+class BeadsCounts(NamedTuple):
+    """BEADS.md content `_count_beads` derives from the epic's rows."""
+
+    rows: list
+    ordinal_map: dict
+    task_status_by_id: dict
+    open: int
+    closed: int
+    blocking_open: int
+    diverged: object  # int, or "unknown" when a plan failed to parse
+    degraded_plans: list
+
+
 def _count_beads(phase, epic_id, rows):
     """BEADS.md's counts from the epic's `bd list` rows: (counts, None), or
     (None, why) when they cannot be known. Writes only through the per-plan
@@ -3783,8 +3796,8 @@ def _count_beads(phase, epic_id, rows):
         # A plan that failed to parse hides its issues from ordinal_map, and
         # _compute_diverged skips them: the count is an undercount.
         diverged_count = "unknown"
-    return (rows, ordinal_map, task_status_by_id, open_count, closed_count,
-            blocking_open, diverged_count, degraded_plans), None
+    return BeadsCounts(rows, ordinal_map, task_status_by_id, open_count, closed_count,
+                       blocking_open, diverged_count, degraded_plans), None
 
 
 def regenerate_beads_md(phase_dir_arg, ws=None):
@@ -3910,25 +3923,24 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
         write_unknown(argv)
         print(f"BEADS.md: {problem} -- counts unknown, ship gate will block", file=sys.stderr)
         return 1
-    rows, ordinal_map, task_status_by_id, open_count, closed_count, blocking_open, diverged_count, degraded_plans = counts
-    if degraded_plans:
+    if counts.degraded_plans:
         # The row counts above are exact (per-phase mode counts every row), so
         # only the gate field is non-numeric; the table still renders.
         print(
-            "BEADS.md: degraded plan(s) " + ", ".join(degraded_plans)
+            "BEADS.md: degraded plan(s) " + ", ".join(counts.degraded_plans)
             + " -- diverged unknown, ship gate will block",
             file=sys.stderr,
         )
-    table = _render_beads_md_table(rows, ordinal_map, task_status_by_id)
+    table = _render_beads_md_table(counts.rows, counts.ordinal_map, counts.task_status_by_id)
 
     frontmatter = (
         "---\n"
         f"phase: {phase_dir.name}\n"
         f"epic: {epic_id}\n"
-        f"open: {open_count}\n"
-        f"closed: {closed_count}\n"
-        f"blocking_open: {blocking_open}\n"
-        f"diverged: {diverged_count}\n"
+        f"open: {counts.open}\n"
+        f"closed: {counts.closed}\n"
+        f"blocking_open: {counts.blocking_open}\n"
+        f"diverged: {counts.diverged}\n"
         f'generated_from: "{" ".join(argv)}"\n'
         f"generated_at: {generated_at}\n"
         "---\n\n"
@@ -3937,7 +3949,7 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
 
     _atomic_write_text(out_path, frontmatter + body)
 
-    print(f"BEADS.md regenerated: {open_count} open, {closed_count} closed (epic {epic_id})")
+    print(f"BEADS.md regenerated: {counts.open} open, {counts.closed} closed (epic {epic_id})")
     return 0
 
 
@@ -4396,9 +4408,8 @@ def _live_beads_problem(phase):
     counts, problem = _count_beads(phase, epic_id, rows)
     if counts is None:
         return problem
-    blocking_open, diverged = counts[5], counts[6]
-    if blocking_open or diverged:
-        return f"blocking_open={blocking_open}, diverged={diverged}; refresh BEADS.md"
+    if counts.blocking_open or counts.diverged:
+        return f"blocking_open={counts.blocking_open}, diverged={counts.diverged}; refresh BEADS.md"
     return None
 
 
