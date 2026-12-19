@@ -95,6 +95,19 @@ def _completed(returncode=0, stdout="", stderr=""):
     return subprocess.CompletedProcess(args=[], returncode=returncode, stdout=stdout, stderr=stderr)
 
 
+def _tree(root):
+    return {str(p.relative_to(root)): p.read_bytes() if p.is_file() else None for p in root.rglob("*")}
+
+
+def _stub_bd_path(tmp):
+    """PATH whose `bd` answers every query with no rows, for gsd-run gate subprocesses."""
+    bin_dir = tmp / "stub-bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "bd").write_text("#!/bin/sh\necho '[]'\n", encoding="utf-8")
+    (bin_dir / "bd").chmod(0o755)
+    return f"{bin_dir}{os.pathsep}{os.environ['PATH']}"
+
+
 @contextlib.contextmanager
 def _in_dir(path):
     prev = Path.cwd()
@@ -7314,6 +7327,8 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             )
             phase_dir = Path(tmp) / ".planning" / "workstreams" / "w" / "phases" / "03-enforcement"
             phase_dir.mkdir(parents=True)
+            (phase_dir / "03-01-PLAN.md").write_text(_regen_two_task_plan_text(), encoding="utf-8")
+            path = _stub_bd_path(Path(tmp))
             outcomes = []
             for beads_md in (None, self._beads_md_text(blocking_open=0, diverged=0)):
                 if beads_md is not None:
@@ -7328,7 +7343,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                         "--raw",
                     ],
                     capture_output=True, text=True, timeout=30,
-                    env={**os.environ, "GSD_HOME": str(home), "HOME": str(home)},
+                    env={**os.environ, "GSD_HOME": str(home), "HOME": str(home), "PATH": path},
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 outcomes.append(json.loads(result.stdout)["block"])
@@ -7343,20 +7358,8 @@ class TestShipPreGenericDispatch(unittest.TestCase):
         """gh#40 D6: root beads.enabled false, workstream w true. gsd-core
         renders the ship:pre gate for --ws w, and ship-gate reads w's config:
         it blocks without a clean BEADS.md and passes with one."""
-        source_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            bundle = root / "bundle-src"
-            bundle.mkdir()
-            for entry in ("capability.json", "scripts", "skills", "fragments"):
-                src = source_root / entry
-                if src.is_dir():
-                    shutil.copytree(src, bundle / entry, ignore=shutil.ignore_patterns("__pycache__"))
-                else:
-                    shutil.copy2(src, bundle / entry)
-            home = root / "home"
-            shutil.copytree(bundle / "scripts", home / ".gsd" / "capabilities" / "beads" / "scripts")
-            env = {**os.environ, "HOME": str(home), "GSD_HOME": str(home)}
             (root / ".planning").mkdir()
             (root / ".planning" / "config.json").write_text('{"beads": {"enabled": false}}', encoding="utf-8")
             ws_config = root / ".planning" / "workstreams" / "w" / "config.json"
@@ -7364,16 +7367,8 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             ws_config.write_text('{"beads": {"enabled": true}}', encoding="utf-8")
             phase_dir = ws_config.parent / "phases" / "03-enforcement"
             phase_dir.mkdir(parents=True)
-
-            def tools(*args):
-                result = subprocess.run(
-                    ["node", str(_gsd_tools_path()), *args],
-                    cwd=str(root), capture_output=True, text=True, timeout=30, env=env,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                return result.stdout
-
-            tools("capability", "install", str(bundle), "--scope", "project", "--yes")
+            (phase_dir / "03-01-PLAN.md").write_text(_regen_two_task_plan_text(), encoding="utf-8")
+            tools = self._installed_project(root)
             hooks = json.loads(tools("loop", "render-hooks", "ship:pre", "--ws", "w", "--raw"))["activeHooks"]
             (predicate,) = [h["check"]["predicate"] for h in hooks if h.get("capId") == "beads" and h.get("kind") == "gate"]
             outcomes = []
@@ -7386,6 +7381,57 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                     "--phase-number", "03", "--raw",
                 ))["block"])
         self.assertEqual(outcomes, [True, False])
+
+    def _installed_project(self, root):
+        """Install this bundle at project scope under root and return a
+        gsd-tools runner that sees a clean stub bd."""
+        source_root = Path(__file__).resolve().parents[1]
+        bundle = root / "bundle-src"
+        bundle.mkdir()
+        for entry in ("capability.json", "scripts", "skills", "fragments"):
+            src = source_root / entry
+            if src.is_dir():
+                shutil.copytree(src, bundle / entry, ignore=shutil.ignore_patterns("__pycache__"))
+            else:
+                shutil.copy2(src, bundle / entry)
+        home = root / "home"
+        shutil.copytree(bundle / "scripts", home / ".gsd" / "capabilities" / "beads" / "scripts")
+        env = {**os.environ, "HOME": str(home), "GSD_HOME": str(home), "PATH": _stub_bd_path(root)}
+
+        def tools(*args):
+            result = subprocess.run(
+                ["node", str(_gsd_tools_path()), *args],
+                cwd=str(root), capture_output=True, text=True, timeout=30, env=env,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            return result.stdout
+
+        tools("capability", "install", str(bundle), "--scope", "project", "--yes")
+        return tools
+
+    @unittest.skipUnless(
+        _gsd_tools_path() is not None and shutil.which("node") is not None,
+        "gsd-tools.cjs / node not found",
+    )
+    def test_verify_post_beads_status_not_skipped_by_fingerprint(self):
+        """gh#40 A5: execute:wave:post already wrote BEADS.md; verify:post must
+        still refresh it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phase_dir = root / ".planning" / "phases" / "03-enforcement"
+            phase_dir.mkdir(parents=True)
+            (root / ".planning" / "config.json").write_text('{"beads": {"enabled": true}}', encoding="utf-8")
+            (phase_dir / "03-BEADS.md").write_text(self._beads_md_text(0, 0), encoding="utf-8")
+            tools = self._installed_project(root)
+            payload = json.loads(tools(
+                "loop", "render-hooks", "verify:post", "--after-fingerprint", str(phase_dir), "--raw",
+            ))
+
+        def status(hooks):
+            return [h for h in hooks if h.get("capId") == "beads" and h.get("ref", {}).get("skill") == "beads-status"]
+
+        self.assertEqual(status(payload.get("skippedHooks", [])), [])
+        self.assertEqual(len(status(payload["activeHooks"])), 1)
 
     def test_ship_step_checks_legacy_phases_before_blocking(self):
         text = (Path(__file__).resolve().parents[1] / "skills/beads-status/SKILL.md").read_text(encoding="utf-8")
@@ -12011,18 +12057,24 @@ class TestShipGate(unittest.TestCase):
     other outcome blocks. Only a disabled project or a phase the user listed in
     `beads.legacy_phases` may pass without BEADS.md."""
 
-    def _run(self, beads_md=None, config=None, arg=None):
+    def _run(self, beads_md=None, config=None, arg=None, live=None, plan=None):
         """`arg` is a phase token resolved from the project root (the shape
-        the manifest gate passes); default is the absolute phase dir."""
+        the manifest gate passes); default is the absolute phase dir. `live` is
+        the `bd list` result (default: no rows)."""
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = _write_ship_override_workspace(Path(tmp), beads_md)
             if config is not None:
                 (Path(tmp) / ".planning" / "config.json").write_text(
                     json.dumps({"beads": config}), encoding="utf-8"
                 )
+            (phase_dir / "01-01-PLAN.md").write_text(plan or _regen_two_task_plan_text(), encoding="utf-8")
+            (Path(tmp) / ".planning" / "STATE.md").write_text("### Blockers/Concerns\n", encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out), _in_dir(tmp):
+            before = _tree(Path(tmp))
+            with mock.patch.object(sync, "run_bd", side_effect=[live or _completed(0, stdout="[]")]), \
+                    contextlib.redirect_stderr(err), contextlib.redirect_stdout(out), _in_dir(tmp):
                 code = sync.main(["ship-gate", str(phase_dir) if arg is None else arg])
+            self.assertEqual(_tree(Path(tmp)), before, "ship-gate wrote something")
         self.last_stdout = out.getvalue()
         return code, err.getvalue()
 
@@ -12085,6 +12137,33 @@ class TestShipGate(unittest.TestCase):
             'generated_from: "bd list --parent ship-epic --all --json -n 0"\n', ""
         )
         self.assertEqual(self._run(text)[0], 1)
+
+    def test_ship_gate_blocks_when_live_open_but_file_clean(self):
+        clean = _ship_override_beads_md_text(blocking_open=0, diverged=0)
+        for name, live in (
+            ("open", _completed(0, stdout='[{"id": "x-1", "status": "open"}]')),
+            ("diverged", _completed(0, stdout='[{"id": "regen-epic.1", "status": "closed"}]')),
+            ("bd failed", _completed(1)),
+            ("bd missing", FileNotFoundError("bd")),
+        ):
+            with self.subTest(name):
+                code, err = self._run(clean, live=live)
+                self.assertEqual(code, 1)
+                self.assertIn("ship-gate: live bd", err)
+
+    def test_ship_gate_writes_nothing(self):
+        """Every `_run` compares the whole tree; an unparseable plan is the case
+        the other readers answer with a STATE.md note."""
+        clean = _ship_override_beads_md_text(blocking_open=0, diverged=0)
+        broken = _regen_two_task_plan_text().replace("</task>", "", 1)
+        for text in (clean, None):
+            code, err = self._run(text, plan=broken)
+            self.assertEqual(code, 1)
+
+    def test_clean_file_without_an_epic_blocks(self):
+        clean = _ship_override_beads_md_text(blocking_open=0, diverged=0)
+        plan = _regen_two_task_plan_text().replace("beads_epic: regen-epic\n", "")
+        self.assertEqual(self._run(clean, plan=plan)[0], 1)
 
     def test_listed_legacy_phase_is_exempt_whatever_beads_md_says(self):
         text = _ship_override_beads_md_text(blocking_open=2, diverged=0)

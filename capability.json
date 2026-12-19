@@ -124,9 +124,7 @@
       "ref": {
         "skill": "beads-status"
       },
-      "produces": [
-        "BEADS.md"
-      ],
+      "produces": [],
       "consumes": [
         "UAT.md"
       ],
