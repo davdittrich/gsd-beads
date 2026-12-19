@@ -187,6 +187,25 @@ class TestPlanSource(unittest.TestCase):
         self.assertEqual(self.bd_status(self.task_id(live)), "open")
         self.assertIn("03-01 closes nothing: SUMMARY pairing disagrees with gsd-core", out)
 
+    def test_has_summary_without_mirrored_candidate_disagrees(self):
+        self.write("03-01-PLAN.md", plan("Live task"))
+        real = sync._gsd
+
+        def flipped(*args):
+            data = real(*args)
+            if "phase-plan-index" in args:
+                data = {**data, "plans": [{**p, "has_summary": True} for p in data["plans"]]}
+            return data
+
+        sync._clear_memos()
+        with mock.patch.object(sync, "_gsd", flipped):
+            summaries = sync.resolve_phase(self.phase).summaries()
+        self.assertEqual(summaries["03-01"], (None, "SUMMARY pairing disagrees with gsd-core"))
+
+    def test_canonical_plan_id_folds_ascii_only(self):
+        # gsd-core's /i regexes have no u flag: U+0130 is not a letter there.
+        self.assertEqual(sync._canonical_plan_id("1\u0130-02-01-PLAN.md"), "02-01")
+
     def test_summary_candidates_parity_with_gsd_core(self):
         layouts = {
             "03-x": {

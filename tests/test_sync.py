@@ -4864,6 +4864,17 @@ class TestReconcileStaleClosed(unittest.TestCase):
         mock_run.assert_not_called()
 
     @mock.patch("subprocess.run")
+    def test_one_run_builds_the_summary_pairing_once(self, mock_run):
+        mock_run.side_effect = _make_close_wave_bd_side_effect()
+        with tempfile.TemporaryDirectory() as tmp:
+            plan_a = (FIXTURES_DIR / "plan-wave-a.md").read_text(encoding="utf-8")
+            plan_b = (FIXTURES_DIR / "plan-wave-b.md").read_text(encoding="utf-8")
+            phase_dir = _write_wave_workspace(Path(tmp), [("01-04", plan_a, True), ("01-05", plan_b, True)])
+            with mock.patch.object(sync, "summary_candidates", wraps=sync.summary_candidates) as spy:
+                self.assertEqual(sync.reconcile_stale_closed(str(phase_dir)), 0)
+        self.assertEqual(spy.call_count, 4)  # one Phase.summaries build: 2 calls per plan
+
+    @mock.patch("subprocess.run")
     def test_two_completed_plans_closes_four_ids_in_one_call(self, mock_run):
         mock_run.side_effect = _make_close_wave_bd_side_effect()
         with tempfile.TemporaryDirectory() as tmp:
@@ -11825,7 +11836,7 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
         CompletedProcess or an exception to raise. Returns (closes, node_calls, out)."""
         node_calls = []
         bd_calls, bd_side = self._bd(self.CLOSED)
-        real = sync._run_gsd_tools
+        real = sync._run_unpatched
 
         def gsd(argv, **kwargs):
             if "verification.status" not in argv:
@@ -11838,7 +11849,7 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(sync, "bd_available", return_value=True), \
              mock.patch.object(sync, "regenerate_beads_md", return_value=0), \
-             mock.patch.object(sync, "_run_gsd_tools", side_effect=gsd), \
+             mock.patch.object(sync, "_run_unpatched", side_effect=gsd), \
              mock.patch("subprocess.run", side_effect=bd_side), \
              contextlib.redirect_stdout(out):
             rc = sync.close_phase_epic(str(phase_dir))

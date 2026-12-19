@@ -24,7 +24,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
-from typing import NamedTuple, Optional
+from typing import Literal, NamedTuple, Optional, Union
 
 BD_TIMEOUT = 15  # seconds; bounded timeout on every bd subprocess call
 GIT_TIMEOUT = 15  # seconds; bounded timeout on every git subprocess call (ship_override)
@@ -439,13 +439,13 @@ class GsdToolsError(ValueError):
 
 # Bound at import: tests fake bd by patching subprocess.run; locating and
 # running gsd-tools stays real.
-_run_gsd_tools = subprocess.run
+_run_unpatched = subprocess.run
 
 
 def _git_line(start, *args):
     """First stdout line of `git -C start <args>`, "" on any failure."""
     try:
-        result = _run_gsd_tools(["git", "-C", str(start), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        result = _run_unpatched(["git", "-C", str(start), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.partition("\n")[0] if result.returncode == 0 else ""
@@ -504,7 +504,7 @@ def _gsd_tools_argv(start):
             return ("node", str(tools))
     found = shutil.which("gsd_run")
     try:
-        identity = found and _run_gsd_tools(
+        identity = found and _run_unpatched(
             [found, "runtime-identity", "--raw"], capture_output=True, text=True, timeout=GSD_TOOLS_TIMEOUT
         ).stdout.rstrip("\n")
     except (OSError, subprocess.SubprocessError):
@@ -525,7 +525,7 @@ def _gsd(root, project, ws, *args):
         env["GSD_PROJECT"] = project
     argv = [*_gsd_tools_argv(root), *args, *(["--ws", ws] if ws else [])]
     try:
-        result = _run_gsd_tools(
+        result = _run_unpatched(
             argv, capture_output=True, text=True, timeout=GSD_TOOLS_TIMEOUT, cwd=root, env=env
         )
         if result.returncode == 0:
@@ -627,9 +627,10 @@ class Phase(NamedTuple):
         or a non-canonical name): never complete, never closed automatically."""
         return self.plans().keys() - self._index().keys()
 
+    @functools.cache
     def summaries(self):
         """{live plan id: (SUMMARY.md, None) or (None, why not)}; why is None
-        when nothing pairs yet. Refused: the mirrored pairing
+        when nothing pairs yet. Memoized until the next verb entry. Refused: the mirrored pairing
         (`summary_candidates`) disagrees with gsd-core's has_summary, the
         SUMMARY pairs with another plan too, or its status is blocked."""
         rel = {i: p.relative_to(self.dir).as_posix() for i, p in self.plans().items()}
@@ -642,10 +643,10 @@ class Phase(NamedTuple):
         for plan_id, has_summary in self._index().items():
             found = [s for s in summary_candidates(rel[plan_id]) if s in listed]
             blocked = [_is_blocked_status(_read_summary_status(self.dir / s)) for s in found]
-            if not found:
-                out[plan_id] = (None, None)
-            elif (False in blocked) != has_summary:
+            if (False in blocked) != has_summary:
                 out[plan_id] = (None, "SUMMARY pairing disagrees with gsd-core")
+            elif not found:
+                out[plan_id] = (None, None)
             elif owners[found[0]] != {plan_id}:
                 out[plan_id] = (None, f"{found[0]} also pairs with another plan")
             elif blocked[0]:
@@ -692,15 +693,22 @@ def resolve_phase(arg, ws=None):
     return Phase(found, data.get("padded_phase") or "", *_phase_scope(found), *paths)
 
 
-def _verb_phase(arg, label, ws=None):
-    """Entry of every phase verb: starts a fresh gsd-tools memo and returns
-    the Phase for `arg` (passed through when it already is one). Returns None
-    after one stdout skip line when gsd-core resolves no single phase or cannot
-    answer, or beads.enabled is false. The arg is never echoed."""
-    if isinstance(arg, Phase):
-        return arg
+def _clear_memos():
+    """Start a verb's fresh gsd-tools and SUMMARY-pairing memos."""
     _gsd.cache_clear()
     _gsd_tools_argv.cache_clear()
+    Phase.summaries.cache_clear()
+
+
+def _verb_phase(arg, label, ws=None):
+    """Entry of every phase verb: starts fresh memos and returns the Phase
+    for `arg`. A passed Phase is returned as is: no memo reset, no enabled
+    check. Returns None after one stdout skip line when gsd-core resolves no
+    single phase or cannot answer, or beads.enabled is false. The arg is
+    never echoed."""
+    if isinstance(arg, Phase):
+        return arg
+    _clear_memos()
     try:
         phase = resolve_phase(arg, ws)
         if read_beads_enabled(phase):
@@ -1466,8 +1474,9 @@ def _plan_id(plan_file):
 
 
 # gsd-core extractCanonicalPlanId tokens (src/core-utils.cts:418-437); JS \d is ASCII.
-_PHASE_TOKEN_RE = re.compile(r"(?:[0-9]{2,}[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE)
-_PLAN_TOKEN_RE = re.compile(r"(?:[0-9]{2}(?![0-9])[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE)
+# Its /i has no u flag, so case folding is ASCII-only: re.ASCII.
+_PHASE_TOKEN_RE = re.compile(r"(?:[0-9]{2,}[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE | re.ASCII)
+_PLAN_TOKEN_RE = re.compile(r"(?:[0-9]{2}(?![0-9])[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE | re.ASCII)
 
 
 def _canonical_plan_id(name):
@@ -1475,7 +1484,7 @@ def _canonical_plan_id(name):
     `<phase>-<plan>` token pair of a plan file name or id, else the name
     without its -PLAN.md/-SUMMARY.md/.md suffix."""
     for suffix in (r"-PLAN\.md\Z", r"-SUMMARY\.md\Z", r"\.md\Z"):
-        name = re.sub(suffix, "", name, flags=re.IGNORECASE)
+        name = re.sub(suffix, "", name, flags=re.IGNORECASE | re.ASCII)
     parts = [part for part in name.split("-") if part]
     i = next((k for k, part in enumerate(parts) if _PHASE_TOKEN_RE.fullmatch(part)), None)
     if i is not None and i + 1 < len(parts) and _PLAN_TOKEN_RE.fullmatch(parts[i + 1]):
@@ -1511,12 +1520,12 @@ def summary_candidates(plan_file):
     pins it to gsd-core's has_summary."""
     folder, _, base = plan_file.rpartition("/")
     folder = folder + "/" if folder else ""
-    base = re.sub(r"\.md\Z", "", base, flags=re.IGNORECASE)
-    found = [folder + re.sub("PLAN", "SUMMARY", base, count=1, flags=re.IGNORECASE) + ".md", folder + base + "-SUMMARY.md"]
-    extended = re.match(r"([0-9]+)-PLAN-([0-9]+)", base, re.IGNORECASE)
+    base = re.sub(r"\.md\Z", "", base, flags=re.IGNORECASE | re.ASCII)
+    found = [folder + re.sub("PLAN", "SUMMARY", base, count=1, flags=re.IGNORECASE | re.ASCII) + ".md", folder + base + "-SUMMARY.md"]
+    extended = re.match(r"([0-9]+)-PLAN-([0-9]+)", base, re.IGNORECASE | re.ASCII)
     if extended:
         found.append(f"{folder}{extended[1]}-{extended[2]}-SUMMARY.md")
-    stem = re.sub(r"-PLAN\Z", "", base, flags=re.IGNORECASE)
+    stem = re.sub(r"-PLAN\Z", "", base, flags=re.IGNORECASE | re.ASCII)
     canonical = _canonical_plan_id(base + ".md")
     if canonical != stem:
         found.append(f"{folder}{canonical}-SUMMARY.md")
@@ -3796,7 +3805,7 @@ class BeadsCounts(NamedTuple):
     open: int
     closed: int
     blocking_open: int
-    diverged: object  # int, or "unknown" when a plan failed to parse
+    diverged: Union[int, Literal["unknown"]]  # "unknown" when a plan failed to parse
     degraded_plans: list
 
 
@@ -3850,12 +3859,12 @@ def _count_beads(phase, epic_id, rows):
                        blocking_open, diverged_count, degraded_plans), None
 
 
-def regenerate_beads_md(phase_dir_arg, ws=None):
+def regenerate_beads_md(phase_or_arg, ws=None):
     """B11/execute:wave:pre (read-only) and execute:wave:post (unchanged):
     always fully overwrite `{phase_dir}/{padded_phase}-BEADS.md` from a
     fresh `bd list --parent <epic>` query -- never read the existing file's
     body to merge or preserve a prior hand edit."""
-    phase = _verb_phase(phase_dir_arg, "regenerate-beads-md", ws)
+    phase = _verb_phase(phase_or_arg, "regenerate-beads-md", ws)
     if phase is None:
         return 0
     phase_dir = phase.dir
@@ -4465,8 +4474,7 @@ def _ship_phase(arg, ws=None):
     """Entry of the ship:pre verbs: a fresh gsd-tools memo, then the Phase
     for `arg`, or None when beads.enabled is false or the phase is legacy.
     Any resolve or config error raises: both verbs fail closed on it."""
-    _gsd.cache_clear()
-    _gsd_tools_argv.cache_clear()
+    _clear_memos()
     phase = resolve_phase(arg, ws)
     return phase if read_beads_enabled(phase) and not _legacy(phase) else None
 
