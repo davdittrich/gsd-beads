@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unittest
@@ -7228,7 +7229,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
     """03-03 Task 1: live (non-mocked) proof that the two real `gsd_run`
     primitives ship.md's new preflight_checks steps 8/9 invoke -- `check
     predicate` (block/allow) and `loop render-hooks` (activeHooks source,
-    including the beads.ship_gate gate-exclusion path) -- behave exactly as
+    including the gate rendered under beads.ship_gate false) -- behave exactly as
     those new steps specify. subprocess.run is never mocked in this class."""
 
     @staticmethod
@@ -7407,6 +7408,93 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                 ))["block"])
         self.assertEqual(outcomes, [True, False])
 
+    def _fence_hooks(self, tools, root, workflow, point, out_var, arguments=""):
+        """Run the installed workflow's own render fence for `point` in a fresh
+        shell, as gsd-core does, and return beads' active hooks."""
+        text = (GSD_TOOLS.parent.parent / "workflows" / workflow).read_text(encoding="utf-8")
+        (fence,) = [f for f in re.findall(r"^ *```bash\n(.*?)^ *```", text, re.M | re.S)
+                    if f"loop render-hooks {point} " in f]
+        script = (f'gsd_run() {{ node "{_gsd_tools_path()}" "$@"; }}\n'
+                  + textwrap.dedent(fence).replace("$ARGUMENTS", arguments)
+                  + f'\nprintf %s "${out_var}"\n')
+        env = {k: tools.env[k] for k in ("HOME", "GSD_HOME", "PATH")}
+        result = subprocess.run(["bash", "-c", script], cwd=str(root), capture_output=True, text=True,
+                                timeout=60, env=env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return [h for h in json.loads(result.stdout)["activeHooks"] if h.get("capId") == "beads"]
+
+    def _ws_project(self, root, root_beads, ws_beads):
+        """Root and workstream `w` beads config, plus a synced phase under `w`."""
+        (root / ".planning").mkdir()
+        (root / ".planning" / "config.json").write_text(json.dumps({"beads": root_beads}), encoding="utf-8")
+        ws_config = root / ".planning" / "workstreams" / "w" / "config.json"
+        ws_config.parent.mkdir(parents=True)
+        ws_config.write_text(json.dumps({"beads": ws_beads}), encoding="utf-8")
+        phase_dir = ws_config.parent / "phases" / "03-enforcement"
+        phase_dir.mkdir(parents=True)
+        (phase_dir / "03-01-PLAN.md").write_text(_regen_two_task_plan_text(), encoding="utf-8")
+        return phase_dir
+
+    def _ship_gate_blocks(self, tools, root, phase_dir):
+        (gate,) = [h for h in self._fence_hooks(tools, root, "ship.md", "ship:pre", "SHIP_PRE_HOOKS_JSON")
+                   if h.get("kind") == "gate"]
+        return json.loads(tools(
+            "check", "predicate", "--predicate", json.dumps(gate["check"]["predicate"]),
+            "--project-dir", str(root), "--phase-dir", str(phase_dir), "--phase-number", "03", "--raw",
+        ))["block"]
+
+    @unittest.skipUnless(
+        _gsd_tools_path() is not None and shutil.which("node") is not None,
+        "gsd-tools.cjs / node not found",
+    )
+    def test_ws_ship_gate_true_blocks_when_root_ship_gate_false_live(self):
+        """The ship.md fence renders in the root scope; the gate still blocks for
+        a workstream that keeps beads.ship_gate true (gsd-beads-i7e7.68)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            phase_dir = self._ws_project(root, {"ship_gate": False}, {"ship_gate": True})
+            tools = self._installed_project(root)
+            self.assertTrue(self._ship_gate_blocks(tools, root, phase_dir))
+
+    @unittest.skipUnless(
+        _gsd_tools_path() is not None and shutil.which("node") is not None,
+        "gsd-tools.cjs / node not found",
+    )
+    def test_ws_ship_gate_false_passes_and_records_bypass_live(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            phase_dir = self._ws_project(root, {"ship_gate": True}, {"ship_gate": False})
+            (phase_dir / "03-BEADS.md").write_text(self._beads_md_text(blocking_open=2, diverged=1), encoding="utf-8")
+            tools = self._installed_project(root)
+            self.assertFalse(self._ship_gate_blocks(tools, root, phase_dir))
+            (root / "stub-bin" / "bd").write_text(
+                '#!/bin/sh\necho \'[{"id": "regen-epic.1", "status": "open"}]\'\n', encoding="utf-8")
+            git = ["git", "-C", str(root)]
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(git + ["config", "user.name", "t"], check=True)
+            subprocess.run(git + ["config", "user.email", "t@t"], check=True)
+            subprocess.run(git + ["commit", "-q", "--allow-empty", "-m", "x"], check=True, env=tools.env)
+            sync_py = Path(tools.env["GSD_HOME"]) / ".gsd" / "capabilities" / "beads" / "scripts" / "sync.py"
+            result = subprocess.run([sys.executable, "-I", str(sync_py), "ship-check", str(phase_dir)],
+                                    cwd=str(root), capture_output=True, text=True, timeout=60, env=tools.env)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            body = subprocess.run(git + ["log", "-1", "--format=%B"], capture_output=True, text=True, check=True).stdout
+        self.assertIn("Beads-Override: ship_gate bypassed", body)
+
+    @unittest.skipUnless(
+        _gsd_tools_path() is not None and shutil.which("node") is not None,
+        "gsd-tools.cjs / node not found",
+    )
+    def test_plan_post_fence_dispatches_sync_for_explicit_ws_live(self):
+        """plan-phase.md renders plan:post before it parses --ws, so the step must
+        render even when the root scope disables beads (gsd-beads-i7e7.68)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._ws_project(root, {"enabled": False}, {"enabled": True})
+            tools = self._installed_project(root)
+            hooks = self._fence_hooks(tools, root, "plan-phase.md", "plan:post", "PLAN_POST_HOOKS_JSON", "3 --ws w")
+        self.assertEqual([h["ref"]["skill"] for h in hooks if h.get("kind") == "step"], ["beads-sync"])
+
     def _installed_project(self, root):
         """Install this bundle at project scope under root and return a
         gsd-tools runner that sees a clean stub bd."""
@@ -7432,6 +7520,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
             return result.stdout
 
         tools("capability", "install", str(bundle), "--scope", "project", "--yes")
+        tools.env = env
         return tools
 
     @unittest.skipUnless(
@@ -7494,7 +7583,7 @@ class TestShipPreGenericDispatch(unittest.TestCase):
         and _capability_json_has_ship_gate(),
         "gsd-tools.cjs / node not found, or Plan 02's ship:pre gates not yet in capability.json",
     )
-    def test_beads_gate_hooks_excluded_step_hook_retained_when_ship_gate_false(self):
+    def test_beads_gate_rendered_and_passes_when_ship_gate_false(self):
         source_root = Path(__file__).resolve().parents[1]
         with tempfile.TemporaryDirectory() as tmp:
             project_root = Path(tmp)
@@ -7582,8 +7671,21 @@ class TestShipPreGenericDispatch(unittest.TestCase):
                 and h.get("kind") == "step"
                 and h.get("ref", {}).get("skill") == "beads-status"
             ]
-            self.assertEqual(gate_hooks, [])
+            self.assertEqual(len(gate_hooks), 1)
             self.assertGreaterEqual(len(step_hooks), 1)
+            phase_dir = project_root / ".planning" / "phases" / "03-enforcement"
+            phase_dir.mkdir(parents=True)
+            shutil.copytree(capability_source / "scripts", isolated_home / ".gsd" / "capabilities" / "beads" / "scripts")
+            gate = subprocess.run(
+                ["node", str(_gsd_tools_path()), "check", "predicate",
+                 "--predicate", json.dumps(gate_hooks[0]["check"]["predicate"]),
+                 "--project-dir", str(project_root), "--phase-dir", str(phase_dir),
+                 "--phase-number", "03", "--raw"],
+                capture_output=True, text=True, timeout=30, cwd=str(project_root),
+                env={**isolated_env, **_keep_gsd_core()},
+            )
+            self.assertEqual(gate.returncode, 0, gate.stderr)
+            self.assertFalse(json.loads(gate.stdout)["block"], gate.stdout)
 
 
 class TestBeadsCloseSteps(unittest.TestCase):
