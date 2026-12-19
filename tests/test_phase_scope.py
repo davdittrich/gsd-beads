@@ -106,7 +106,9 @@ class TestPhaseScope(unittest.TestCase):
         empty = self.root / "empty"
         empty.mkdir()
         homes = ("HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME")
-        return {**{k: str(empty) for k in homes}, "PATH": str(Path(shutil.which("node")).parent)}
+        # git too: the locator asks it for the toplevel, and CI's node sits in another directory.
+        path = os.pathsep.join(str(Path(shutil.which(tool)).parent) for tool in ("node", "git"))
+        return {**{k: str(empty) for k in homes}, "PATH": path}
 
     def test_locator_finds_project_claude_install(self):
         self.write("config.json", json.dumps({"beads": {"enabled": False}}))
