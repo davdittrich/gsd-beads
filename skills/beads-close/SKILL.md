@@ -9,12 +9,10 @@ allowed-tools:
 
 Display `GSD > BEADS CLOSE` before any tool call.
 
-Read `.planning/config.json`. Stop silently only when `config.beads.enabled` is explicitly `false`; a
-missing file, `beads` object, or `enabled` key means enabled.
+Phase: the workflow's `PHASE_DIR` (`phase_dir`), else `$ARGUMENTS`. A number takes `--ws <name>` in a workstream; `--auto` is ignored. `sync.py` checks
+`beads.enabled` itself and prints one skip line when it is off.
 
-One Bash call. Only the phase directory (or a bare phase number, which the commands resolve) matters; use the
-dispatch's phase directory, else `$ARGUMENTS`. Flags such as `--auto <ws>` are ignored, so passing the whole
-`$ARGUMENTS` is acceptable.
+One Bash call:
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"

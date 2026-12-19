@@ -9072,15 +9072,15 @@ if [ ! -f "$SYNC_PY" ]; then
   exit 1
 fi"""
     RAW_FENCES = (
-        ("beads-sync:create-issues", "beads-sync/SKILL.md", ("create-issues <PLAN.md path>",)),
+        ("beads-sync:create-issues", "beads-sync/SKILL.md", ("create-issues <phase directory>",)),
         ("beads-recall:recall", "beads-recall/SKILL.md", ("beads-recall <phase directory>",)),
         ("beads-migrate-todos:migrate", "beads-migrate-todos/SKILL.md", ("migrate-todos",)),
         ("beads-status:wave-status", "beads-status/SKILL.md", ("wave-status-block <phase directory> <plan id> [<plan id> ...]",)),
         ("beads-status:regenerate", "beads-status/SKILL.md", ("regenerate-beads-md <phase directory>",)),
         ("beads-close:close-phase-epic", "beads-close/SKILL.md", ("close-phase-epic <phase directory>", "reconcile-report <phase directory>")),
         ("beads-status:ship-override", "beads-status/SKILL.md", ("ship-override <phase directory>",)),
-        ("beads-status:status", "beads-status/SKILL.md", ("status [phase directory]",)),
-        ("beads-status:close-wave", "beads-status/SKILL.md", ("close-wave <phase directory> <plan id> [<plan id> ...]",)),
+        ("beads-status:status", "beads-status/SKILL.md", ("status <phase directory>",)),
+        ("beads-status:reconcile", "beads-status/SKILL.md", ("reconcile-stale-closed <phase directory>",)),
     )
     def _skill_path(self, relative):
         return self.ROOT / "skills" / relative
@@ -12068,6 +12068,21 @@ class TestShipGate(unittest.TestCase):
     def test_listed_legacy_phase_is_exempt_whatever_beads_md_says(self):
         text = _ship_override_beads_md_text(blocking_open=2, diverged=0)
         self.assertEqual(self._run(text, {"legacy_phases": ["01"]})[0], 0)
+
+
+
+class TestPhaseSkillInputs(unittest.TestCase):
+    """gh#40 D5: gsd-core dispatches a step skill without arguments, so each
+    phase skill names where its phase comes from and leaves config to sync.py."""
+
+    PHASE_SOURCE = "Phase: the workflow's `PHASE_DIR` (`phase_dir`), else `$ARGUMENTS`."
+
+    def test_each_phase_skill_names_phase_source(self):
+        for skill in ("beads-recall", "beads-sync", "beads-status", "beads-close"):
+            with self.subTest(skill=skill):
+                text = (Path(__file__).resolve().parents[1] / "skills" / skill / "SKILL.md").read_text(encoding="utf-8")
+                self.assertIn(self.PHASE_SOURCE, text)
+                self.assertNotIn(".planning/config.json", text)
 
 
 if __name__ == "__main__":

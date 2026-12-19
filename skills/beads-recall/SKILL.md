@@ -9,27 +9,15 @@ allowed-tools:
 
 Display `GSD > BEADS RECALL` before any tool call.
 
-## Step 1 -- Config gate
+Phase: the workflow's `PHASE_DIR` (`phase_dir`), else `$ARGUMENTS`. `plan:pre` passes `<phase> [--ws W]`; pass it whole. `sync.py` checks
+`beads.enabled` and `bd` itself: when either is off it prints one skip line and exits 0; a `bd`
+failure also goes to the scope's `STATE.md` under `### Blockers/Concerns` and overwrites
+`BEADS-RECALL.md` with `recall_status: failed`. This step is `onError: skip`: recall never fails a
+phase.
 
-Read `.planning/config.json`. Print the message below and stop only when `config.beads.enabled` is
-explicitly `false`; a missing file, a missing `beads` object, and a missing `enabled` key all mean
-enabled.
+## Step 1 -- Recall dispatch
 
-```
-GSD > BEADS RECALL
-
-Beads recall is disabled (beads.enabled).
-Nothing was written; the loop proceeds normally.
-```
-
-This step is `onError: skip`: recall never fails a phase.
-
-## Step 3 -- Recall dispatch
-
-`sync.py` checks `bd` itself. When `bd` is absent, failing, or locked it prints one notice line,
-appends to `.planning/STATE.md` under `### Blockers/Concerns`, overwrites `BEADS-RECALL.md` with
-`recall_status: failed`, and exits 0; go straight to the call. One Bash call, passing the phase
-directory:
+One Bash call, passing the phase:
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"
@@ -47,14 +35,14 @@ python3 -I "$SYNC_PY" beads-recall <phase directory>
 ```
 
 One `bd list` call fetches every open, non-epic issue. Each is matched to the phase's scope by a
-`<beads-id>` reverse lookup against every `PLAN.md`'s `<files>` element, then by a
+`<beads-id>` reverse lookup against every plan's `<files>` element, then by a
 case-insensitive substring match on its description. The result goes to
 `{phase_dir}/{padded_phase}-BEADS-RECALL.md`, even when no issue is open. An issue matching
 neither way is listed under "Unscoped", never dropped. A successful run carries
 `recall_status: ok`; a failed `bd list` overwrites the file with `recall_status: failed` and a
 `recall_error`, so one key tells a consumer which it is.
 
-## Step 4 -- Report
+## Step 2 -- Report
 
 Print the one-line summary `sync.py` printed: `BEADS-RECALL.md written: <n> matched, <m> unscoped
 (<t> open issue(s) total)`, or `BEADS-RECALL.md recall failed: <reason>` when `bd` was unavailable

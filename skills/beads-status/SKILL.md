@@ -1,7 +1,7 @@
 ---
 name: gsd-beads-status
 description: "Use when a gsd lifecycle point dispatches beads (execute:wave:pre, execute:wave:post, verify:post, ship:pre), or when asked for a phase's plan-task to bd-issue status report with orphans on both sides"
-argument-hint: "[phase directory] [plan id...] -- lifecycle dispatch passes plan ids; a bare on-demand call passes only [phase directory] (or nothing, to use the current phase)"
+argument-hint: "<phase directory or number> [plan id...]"
 allowed-tools:
   - Read
   - Bash
@@ -9,22 +9,11 @@ allowed-tools:
 
 Display `GSD > BEADS STATUS` before any tool call.
 
-## Step 1 -- Config gate
+Phase: the workflow's `PHASE_DIR` (`phase_dir`), else `$ARGUMENTS`. Every `<phase directory>` below is that phase. `sync.py` checks `beads.enabled` itself
+and prints one skip line when it is off. Every point is `onError: skip`: a failure here never fails
+the phase.
 
-Read `.planning/config.json`. Print the message below and stop only when `config.beads.enabled` is
-explicitly `false`; a missing file, a missing `beads` object, and a missing `enabled` key all mean
-enabled.
-
-```
-GSD > BEADS STATUS
-
-Beads status is disabled (beads.enabled).
-Nothing was closed; the loop proceeds normally.
-```
-
-Every point is `onError: skip`: a failure here never fails the phase.
-
-## Step 1.5 -- Pick the branch
+## Step 1 -- Pick the branch
 
 Run exactly the branch for the dispatching point, then stop. The branches are not interchangeable:
 closing at `execute:wave:pre` closes issues before the wave's work exists, and `verify:post` carries
@@ -40,7 +29,7 @@ no plan ids.
 
 ## Step 2a -- execute:wave:pre: compose the wave-status block
 
-One Bash call, passing the phase directory and **every** plan id in the wave:
+One Bash call, passing the phase and the workflow's whole `WAVE_PLAN_IDS` list:
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"
@@ -90,11 +79,11 @@ It rewrites `BEADS.md` from live `bd` state, recomputing `blocking_open` and `di
 ## Step 2c -- ship:pre: re-check live state, record an override
 
 The ship gate already reads the `verify:post` snapshot of `BEADS.md`; issues opened since then are
-unseen. First check `beads.legacy_phases` in `.planning/config.json`. A phase listed there is
+unseen. First read `beads.legacy_phases` (`gsd_run query config-get beads.legacy_phases --default '[]'`). A phase listed there is
 exempt: print nothing and stop. For any other phase, run Step 2b's command, which regenerates
 `BEADS.md` from live `bd`. Then read
-`{padded_phase}-BEADS.md`'s `blocking_open` and `diverged` frontmatter and `beads.ship_gate` from
-`.planning/config.json`. A field counts as nonzero when it is not `0` (`unknown` counts).
+`{padded_phase}-BEADS.md`'s `blocking_open` and `diverged` frontmatter and `beads.ship_gate`
+(`gsd_run query config-get beads.ship_gate --default true`). A field counts as nonzero when it is not `0` (`unknown` counts).
 
 - `beads.ship_gate` is not `false` and a field is nonzero: print `SHIP BLOCKED: beads reports
   blocking_open=<n> diverged=<n> since the gate read BEADS.md. Do not push or create a PR; resolve
@@ -120,8 +109,7 @@ python3 -I "$SYNC_PY" ship-override <phase directory>
 
 ## Step 2e -- bare invocation: on-demand status
 
-Pass `$ARGUMENTS` through as the phase directory (or number). With no argument, pass none:
-`sync.py status` resolves the current phase from `STATE.md` itself.
+Pass `$ARGUMENTS` through as the phase.
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"
@@ -135,7 +123,7 @@ if [ ! -f "$SYNC_PY" ]; then
   echo "gsd-beads: sync.py not found in global or plugin roots" >&2
   exit 1
 fi
-python3 -I "$SYNC_PY" status [phase directory]
+python3 -I "$SYNC_PY" status <phase directory>
 ```
 
 Print stdout verbatim, including both orphan sections ("Issues with no matching plan task" and
@@ -143,14 +131,13 @@ Print stdout verbatim, including both orphan sections ("Issues with no matching 
 
 ## Step 2f -- execute:wave:post: close completed plans' issues
 
-The `PostToolUse` hook runs `sync.py lifecycle-dispatch execute:wave:post` here. It reconciles the
-whole phase: every completed plan's open issues close, so a wave whose dispatch was skipped heals
-on the next one. A plan is **complete** when its `SUMMARY.md` exists and its top-level frontmatter
-`status` is `complete` or absent (`halted`, `blocked`, `incomplete`, an unknown or an empty value is not complete); tasks without a `<beads-id>` are skipped without error.
+One Bash call, passing only the phase. It closes the open issues of every completed plan in the
+phase. A wave whose dispatch was skipped gets its issues closed at the next dispatch.
 
-`close-wave` is the manual form, for a runtime without `PostToolUse` or a call carrying
-`WAVE_PLAN_IDS` (the plan ids completed in this wave: several plans, each with several tasks).
-Pass the whole list to one invocation:
+A plan counts as done when gsd-core pairs its `SUMMARY.md` with this plan alone and that file's
+top-level frontmatter `status` is `complete` or absent. Any other value, `halted`, `blocked` and
+`incomplete` included, leaves the plan open. A superseded plan is never complete: a human closes its issues.
+Tasks without a `<beads-id>` are skipped without error.
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"
@@ -164,12 +151,13 @@ if [ ! -f "$SYNC_PY" ]; then
   echo "gsd-beads: sync.py not found in global or plugin roots" >&2
   exit 1
 fi
-python3 -I "$SYNC_PY" close-wave <phase directory> <plan id> [<plan id> ...]
+python3 -I "$SYNC_PY" reconcile-stale-closed <phase directory>
 ```
 
-The script collects the `<beads-id>` of every task in a complete plan, drops ids already closed,
-and closes the rest in one `bd close` call. `sync.py` checks `bd` itself: when `bd` is absent,
-failing, or locked it prints one notice, appends to `.planning/STATE.md` under
+`close-wave <phase directory> <plan id> [<plan id> ...]` is the manual form for named plans.
+Both take the `<beads-id>` of every task in a complete plan, skip issues already closed, and
+close the rest in one `bd close` call. On a `bd` failure (absent, failing or locked) `sync.py`
+prints one notice, appends to the scope's `STATE.md` under
 `### Blockers/Concerns`, and exits 0.
 
 ### `resolves_issues:` -- closing a standalone issue
@@ -195,5 +183,5 @@ a newly filed follow-up cannot close it. A listed id may be any open bd issue, n
 
 ## Step 3 -- Report
 
-Print the one-line summary `sync.py` printed: `Closed <n> issue(s) across <m> plan(s) (...)`, or
+Print the one-line summary `sync.py` printed: `Closed <n> issue(s) across <m> plan(s) ...`, or
 the skip notice (`bd unavailable -- sync skipped`, or ``beads enabled but no bd workspace, and auto `bd init` did not succeed -- sync skipped; run `bd init` ``).

@@ -72,8 +72,8 @@ Bump `--ref` to the latest tag from `git tag --sort=-creatordate | head -1` when
 
 The capability is on by default: `beads.enabled` defaults to `true`, so a fresh install runs
 with issue tracking on. Opt out by setting `beads.enabled: false` in the project's
-`.planning/config.json` — every step below checks that gate first and no-ops when a project has
-opted out (a skill prints a notice). See [Configuration](#configuration) below for the full key
+`.planning/config.json` — `sync.py` checks that gate in the phase's gsd-core scope at every step
+below and prints one skip line when a project has opted out. See [Configuration](#configuration) below for the full key
 list.
 
 gsd-core's own lifecycle commands drive `bd` state directly:

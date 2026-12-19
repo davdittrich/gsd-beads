@@ -1,6 +1,5 @@
-An open-issue recall for this phase — `BEADS-RECALL.md` — was just attempted in this phase's own
-directory (`.planning/phases/<this-phase>/<NN>-BEADS-RECALL.md`, where `<NN>` is the phase's
-two-digit ordinal prefix). Read `BEADS-RECALL.md` before finalizing this phase's task scope, and
+An open-issue recall for this phase — `BEADS-RECALL.md` — was just attempted in the phase
+directory this workflow passed (`<phase_dir>/<padded_phase>-BEADS-RECALL.md`). Read `BEADS-RECALL.md` before finalizing this phase's task scope, and
 check its `recall_status` frontmatter key first:
 - `recall_status: ok` — the file names every currently open bd task that scope-matched this
   phase, plus a separate Unscoped heading for everything that could not be confidently matched but
