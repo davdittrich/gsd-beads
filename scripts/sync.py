@@ -436,10 +436,15 @@ class GsdToolsError(ValueError):
     """gsd-tools is missing, failed, or printed no JSON: the answer is unknown."""
 
 
+# Bound at import: tests fake bd by patching subprocess.run; locating and
+# running gsd-tools stays real.
+_run_gsd_tools = subprocess.run
+
+
 def _git_line(start, *args):
     """First stdout line of `git -C start <args>`, "" on any failure."""
     try:
-        result = subprocess.run(["git", "-C", str(start), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
+        result = _run_gsd_tools(["git", "-C", str(start), *args], capture_output=True, text=True, timeout=GIT_TIMEOUT)
     except (OSError, subprocess.SubprocessError):
         return ""
     return result.stdout.partition("\n")[0] if result.returncode == 0 else ""
@@ -498,7 +503,7 @@ def _gsd_tools_argv(start):
             return ("node", str(tools))
     found = shutil.which("gsd_run")
     try:
-        identity = found and subprocess.run(
+        identity = found and _run_gsd_tools(
             [found, "runtime-identity", "--raw"], capture_output=True, text=True, timeout=GSD_TOOLS_TIMEOUT
         ).stdout.rstrip("\n")
     except (OSError, subprocess.SubprocessError):
@@ -506,10 +511,6 @@ def _gsd_tools_argv(start):
     if identity and identity.startswith('{"packageName":"@opengsd/gsd-core"') and identity.endswith("}"):
         return (found,)
     raise GsdToolsError("gsd-tools not found")
-
-
-# Bound at import: tests fake bd by patching subprocess.run; gsd-tools stays real.
-_run_gsd_tools = subprocess.run
 
 
 @functools.cache
