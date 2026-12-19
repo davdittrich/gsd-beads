@@ -2,7 +2,7 @@
 unittest` process per test class, at most N at a time. Prints the full
 output of each class that failed or whose summary carries counts (skips,
 expected failures), then one total. Exits non-zero
-when any class fails.
+when any class fails, a module fails to import, or no test is discovered.
 
 Usage: python3 tests/run.py [N]   (default N: CPU count)
 """
@@ -27,9 +27,17 @@ def run_class(name):
 
 
 def main():
+    loader = unittest.TestLoader()
+    suite = loader.discover(str(HERE), top_level_dir=str(HERE))
+    if loader.errors:
+        print(*loader.errors, sep="\n", file=sys.stderr)
+        return 1
     classes = {}
-    for test_id in test_ids(unittest.defaultTestLoader.discover(str(HERE), top_level_dir=str(HERE))):
+    for test_id in test_ids(suite):
         classes.setdefault(test_id.rsplit(".", 1)[0], []).append(test_id)
+    if not classes:
+        print("no tests discovered", file=sys.stderr)
+        return 1
     # Largest classes first, so a long one does not start last.
     names = sorted(classes, key=lambda name: -len(classes[name]))
     with ThreadPoolExecutor(int(sys.argv[1]) if len(sys.argv) > 1 else os.cpu_count() or 1) as pool:
