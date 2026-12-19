@@ -151,7 +151,8 @@ each dispatch (execute-phase's, verify-work's and autonomous's `verify:post`, an
 ## Configuration
 
 Every gsd-beads setting lives in the project's `.planning/config.json` under a single `beads`
-object, and the shipped defaults are declared in
+object (a workstream's or `GSD_PROJECT`'s own `config.json` overrides it key by key), and the
+shipped defaults are declared in
 `capability.json` at the repository root.
 
 | Key | Type | Values | Default | Effect |
@@ -159,7 +160,7 @@ object, and the shipped defaults are declared in
 | `beads.enabled` | boolean | `true` / `false` | `true` | Master toggle for the beads issue-tracking capability. |
 | `beads.sync_mode` | enum | `authoritative`, `mirror` | `"authoritative"` | Governs whether an explicit `sync.py create-issues <plan>` strips synced task bodies out of `PLAN.md`: `authoritative` strips because native task resolution reads authoritative content from `bd`, `mirror` never strips. `authoritative` strips a task only after one batched `bd show` returns the description and acceptance criteria that were sent (line endings and trailing spaces ignored). A mismatch gets one `bd update` repair and a re-check; if that still differs, or `bd` fails, the task stays in `PLAN.md` and is not retried by later syncs. |
 | `beads.ship_gate` | boolean | `true` / `false` | `true` | When true, `ship:pre` blocks on `BEADS.md`'s `blocking_open` or `diverged` frontmatter fields being non-zero, on non-zero or unknown live `bd` counts, or when `BEADS.md` is missing. The gate passes without `BEADS.md` only when `beads.enabled` is `false` or the phase is listed in `beads.legacy_phases`. |
-| `beads.legacy_phases` | list of strings | zero-padded phase numbers, e.g. `["01", "02"]` | `[]` | Phases that predate beads: `ship:pre` skips the gate for them. Any other phase without a synced epic still blocks, since that can be a failed `plan:post` sync. Not a declared gsd-core config slice (those have no list type); `sync.py` reads it from `.planning/config.json`. A non-list value counts as empty. |
+| `beads.legacy_phases` | list of strings | zero-padded phase numbers, for example `["01", "02"]` | `[]` | Phases that predate beads: `ship:pre` skips the gate for them. Any other phase without a synced epic still blocks, since that can be a failed `plan:post` sync. A non-list value counts as empty. |
 | `beads.epic_per` | enum | `phase`, `milestone` | `"phase"` | `phase`: one epic per phase, as today. `milestone`: one epic shared across every phase in the current milestone. |
 
 ```json
@@ -175,20 +176,20 @@ object, and the shipped defaults are declared in
 
 ### How a value is resolved
 
-Every skill and `sync.py` apply one gate: the capability is disabled only when
-`.planning/config.json` has a `beads` object whose `enabled` is the boolean `false`. Anything else
-(no file, no `beads` object, no `enabled` key) falls through to the `capability.json` default of
-`true`.
+`sync.py` reads each `beads.<key>` with gsd-core `config-get` in the phase's own scope (root,
+workstream or `GSD_PROJECT`), so a scoped `config.json` inherits the root's other keys. A value of
+the wrong type counts as the default: the string `"false"` does not disable beads. The capability
+is disabled only when `beads.enabled` is the boolean `false`.
 
 When disabled, every lifecycle step no-ops rather than fails, since all eight steps are declared
-`onError: skip`. Skills print a notice.
+`onError: skip`. Skills print a notice. When gsd-core cannot answer (gsd-tools not found, or a
+malformed `config.json`), each verb prints one skip line and changes nothing, and the ship gate
+blocks.
 
-`epic_per` is re-read fresh from `.planning/config.json` at each epic-creation call site, not
-resolved once per session, and falls back to `phase` when the file is absent, the JSON is
-malformed, or the key is missing.
-
-`ship_gate` is read at `ship:pre` alongside `BEADS.md`'s `blocking_open`/`diverged` fields. The gate passes only when the file and a read-only live `bd` count are both zero; re-run verify-work to refresh a stale file.
-Setting it to `false` while either field is non-zero does not silently skip the gate: the bypass
+At `ship:pre` the gate passes only when `BEADS.md` and a read-only live `bd` count are both zero.
+A wave close and `verify:post` regenerate the file; a gate failure prints the command that
+refreshes it. `beads-status` then regenerates `BEADS.md` once more and blocks the ship on a
+nonzero count unless `beads.ship_gate` is `false`. Setting it to `false` while either field is non-zero does not silently skip the gate: the bypass
 is recorded as a `Beads-Override:` git trailer on the amended ship commit plus a best-effort `bd`
 comment on the phase epic, and the amend is refused when HEAD is already pushed.
 
