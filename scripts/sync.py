@@ -580,11 +580,16 @@ class Phase(NamedTuple):
         return "".join(f"{kind}-{name}/".lower() for kind, name in (("proj", self.project), ("ws", self.ws)) if name)
 
     def plan_key(self, plan_path):
-        """Key stem of a plan: its gsd-core canonical plan id, lower-cased,
-        prefixed `<phase>/` unless it starts with the padded phase (nested
-        plans/ ids do not)."""
-        key = _canonical_plan_id(_plan_id(plan_path.relative_to(self.dir).as_posix())).lower()
-        return key if key.startswith(self.padded.lower()) else f"{self.padded.lower()}/{key}"
+        """Key stem of a plan: its gsd-core plan id (never the canonical one,
+        which slugged plans share), lower-cased, prefixed `<phase>/` unless it
+        starts `<padded phase>-` or `<padded phase>/`, as `foreign` requires.
+        A nested file's `.md` is trimmed."""
+        rel = plan_path.relative_to(self.dir).as_posix()
+        key = _plan_id(rel)
+        if "/" in rel:
+            key = key.removesuffix(".md")
+        key = key.lower()
+        return key if re.match(re.escape(self.padded.lower()) + "[-/]", key) else f"{self.padded.lower()}/{key}"
 
     def foreign(self, row, epic_id=None):
         """Why bd `row` is not this phase's to write, else None. Each epic,

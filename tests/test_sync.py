@@ -10866,6 +10866,45 @@ class _KeyedFakeBd:
         return _completed(0, stdout=f"{issue_id}\n")
 
 
+class TestSluggedPlanKeys(unittest.TestCase):
+    """gsd-beads-i7e7.50: two plans with one canonical id never share a key."""
+
+    def test_slugged_plans_with_one_task_title_get_their_own_issues(self):
+        text = _no_beads_id_plan_text("01").replace("beads_epic: standalone-marker\n", "")
+        fake = _KeyedFakeBd()
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_dir = _write_wave_workspace(
+                Path(tmp), [("01-01-alpha", text, False), ("01-01-beta", text, False)], with_state=True
+            )
+            plans = [phase_dir / f"01-01-{n}-PLAN.md" for n in ("alpha", "beta")]
+            with mock.patch.object(sync.subprocess, "run", side_effect=fake), \
+                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                first = [sync.create_issues(str(p)) for p in plans]
+                created = list(fake.creates)
+                second = [sync.create_issues(str(p)) for p in plans]
+            bound = [re.search(r"<beads-id>(fk-[^<]+)</beads-id>", p.read_text(encoding="utf-8"))[1] for p in plans]
+
+        self.assertEqual((first, second), ([0, 0], [0, 0]))
+        self.assertNotEqual(*bound)
+        for issue_id, name in zip(bound, ("alpha", "beta")):
+            self.assertIn(f"gsd-key:01-01-{name}-t1", fake.rows[issue_id]["labels"])
+        self.assertEqual(fake.creates, created)
+        self.assertEqual(fake.closes, [])
+
+    def test_keys_are_distinct_and_owned_by_their_phase(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_dir = Path(tmp) / ".planning" / "phases" / "03-x"
+            phase_dir.mkdir(parents=True)
+            phase = sync.resolve_phase(phase_dir)
+            keys = [phase.plan_key(phase.dir / name) for name in (
+                "03-01-alpha-PLAN.md", "03-01-alpha.md-PLAN.md", "030-01-PLAN.md", "plans/PLAN-04.md")]
+            self.assertEqual(len(set(keys)), 4, keys)
+            for key in keys:
+                self.assertIsNone(phase.foreign({"labels": [f"gsd-key:{key}-t1"]}), key)
+            self.assertEqual(keys[3], "03/plans/plan-04")
+            self.assertEqual(phase.plan_key(phase.dir / "03-02-PLAN.md"), "03-02")
+
+
 class TestEnsureIssue(unittest.TestCase):
     """RS3 (gsd-beads-cjbc.44): every bd create goes through ensure_issue,
     which looks the stable `gsd-key:` label up first, so a create whose id

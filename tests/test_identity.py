@@ -121,7 +121,7 @@ class TestIdentity(unittest.TestCase):
             ["gsd-key:03-epic"],
             ["gsd-key:03-01-t1", "gsd-key:03-epic"],
             ["gsd-key:03-01-t2", "gsd-key:03-epic"],
-            ["gsd-key:03-02-t1", "gsd-key:03-epic"],
+            ["gsd-key:03-02-slug-t1", "gsd-key:03-epic"],  # a slug is part of the plan id
         ])
 
     def test_depends_on_short_and_nested_alias(self):
