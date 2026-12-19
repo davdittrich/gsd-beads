@@ -7645,10 +7645,8 @@ Fixture for TestOnDemandStatus -- task 1 synced, task 2 never synced.
 def _write_status_workspace(tmp_path, phase_dir_name, plans, current_phase=None):
     """Lay out a minimal .planning/ tree with one phase dir (phase_dir_name)
     holding each (plan_id, plan_text) pair, plus a STATE.md -- carrying
-    `current_phase` frontmatter (D-08's default-resolution source) when
-    given, otherwise the plain Blockers/Concerns-only shape every other
-    class's workspace helper already writes. Returns (project_root,
-    phase_dir)."""
+    `current_phase` frontmatter when given, otherwise the plain
+    Blockers/Concerns-only shape. Returns (project_root, phase_dir)."""
     planning_dir = tmp_path / ".planning"
     phase_dir = planning_dir / "phases" / phase_dir_name
     phase_dir.mkdir(parents=True)
@@ -8820,10 +8818,9 @@ class TestClosePhaseEpic(unittest.TestCase):
 
 
 class TestReadSyncMode(unittest.TestCase):
-    """17-02 Task 3 (D-06): read_sync_mode is a one-line read_beads_config
-    accessor for beads.sync_mode, matching read_epic_per/read_beads_enabled's
-    shape immediately above it -- default is the shipped authoritative
-    value."""
+    """17-02 Task 3 (D-06): read_sync_mode reads beads.sync_mode like
+    read_epic_per/read_beads_enabled; the default is the shipped
+    authoritative value."""
 
     def _mode_for(self, payload):
         with tempfile.TemporaryDirectory() as tmp:
