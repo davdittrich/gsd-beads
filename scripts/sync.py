@@ -175,21 +175,6 @@ DEPENDS_ON_RE = re.compile(r"^depends_on:\s*\[(.*?)\]\s*$", re.MULTILINE)
 #     - "01-01"
 # parse_depends_on falls back to this regex when DEPENDS_ON_RE doesn't match.
 DEPENDS_ON_BLOCK_RE = re.compile(r"^depends_on:\s*\n((?:^[ \t]*-[ \t]*.+\n?)+)", re.MULTILINE)
-# TRUTH-04: phase segment widened to `\d+(?:\.\d+)?` so a decimal phase
-# number (`10.1-01-PLAN.md`, the `/gsd-phase --insert` form) is discovered
-# too -- the sibling `sota-numerics` capability already carries the
-# equivalent widening for its own copy of this pattern
-# (`sota-numerics/scripts/check-alternatives.py`), naming this beads pattern
-# as the too-narrow one. Anchored at both ends with every repeated group
-# separated by a mandatory literal (`.`, `-`), so no two quantifiers can
-# match the same input span -- no nested quantifiers, no catastrophic
-# backtracking (ReDoS discipline, T-17-01-02). `\d` (not `[0-9]`) is kept
-# to preserve today's Unicode-aware matching semantics exactly -- narrowing
-# is a deliberate non-change, out of TRUTH-04's scope. The ordinal segment
-# widens to `\d+` to match the sibling pattern exactly; safe because the
-# captured group is only ever used as a dict key, never joined onto a path
-# (T-01-04).
-PLAN_FILE_RE = re.compile(r"^(\d+(?:\.\d+)?-\d+)-PLAN\.md$")
 # B12 migrate-todos: a pending todo's frontmatter (add-todo.md's schema --
 # created/title/area/severity/files, block-list files:) plus its
 # ## Problem/## Solution body. TITLE_RE allows spaces (title text), AREA_RE/
@@ -515,6 +500,46 @@ class Phase(NamedTuple):
         raw = default if isinstance(default, str) else json.dumps(default)
         value = _gsd(self.root, self.project, self.ws, "config-get", f"beads.{key}", "--default", raw)
         return value if default is None or isinstance(value, type(default)) else default
+
+    def _listed(self, kind):
+        """Phase-relative `plans` or `summaries` files gsd-core lists, superseded included."""
+        return _gsd(self.root, self.project, self.ws, "phases", "list", "--type", kind, "--phase", self.padded)["files"]
+
+    def _index(self):
+        """{plan id: has_summary} of the live plans, in gsd-core wave order."""
+        data = _gsd(self.root, self.project, self.ws, "phase-plan-index", self.padded)
+        has = {p["id"]: p["has_summary"] for p in data["plans"]}
+        return {i: has[i] for w in sorted(data["waves"], key=int) for i in data["waves"][w]}
+
+    def plans(self):
+        """{gsd-core plan id: Path} of every plan file gsd-core lists: live
+        plans in wave order, then `superseded()` ones."""
+        files = {_plan_id(f): self.dir / f for f in self._listed("plans")}
+        live = self._index()
+        if len(files) != len(self._listed("plans")) or not live.keys() <= files.keys():
+            raise GsdToolsError("gsd-core plan ids do not map to its plan files")
+        return {**{i: files[i] for i in live}, **files}
+
+    def superseded(self):
+        """Plan ids gsd-core lists but does not schedule (`status: superseded`
+        or a non-canonical name): never complete, never closed automatically."""
+        return self.plans().keys() - self._index().keys()
+
+    def summary(self, plan_id):
+        """SUMMARY.md of live plan `plan_id`, or None: none, superseded, the
+        SUMMARY pairs with another plan too, or the mirrored pairing
+        (`summary_candidates`) disagrees with gsd-core's has_summary."""
+        live = self._index()
+        if plan_id not in live:
+            return None
+        rel = {i: p.relative_to(self.dir).as_posix() for i, p in self.plans().items()}
+        summaries = set(self._listed("summaries"))
+        found = [s for s in summary_candidates(rel[plan_id]) if s in summaries]
+        countable = [s for s in found if not _is_blocked_status(_read_summary_status(self.dir / s))]
+        if not found or bool(countable) != live[plan_id]:
+            return None
+        owners = [i for i, r in rel.items() if found[0] in summary_candidates(r)]
+        return self.dir / found[0] if owners == [plan_id] else None
 
 
 def _phase_scope(phase_dir):
@@ -1327,35 +1352,61 @@ def migrate_todos(pending_dir_arg):
     return 0
 
 
-def discover_plan_files(phase_dir):
-    """Map ordinal-prefix ("01-01") -> Path for every `NN-NN-PLAN.md` file
-    directly in phase_dir.
-
-    T-01-04: a `depends_on` entry is matched against this discovered set,
-    never joined onto a path built from artifact text.
-    """
-    discovered = {}
-    for candidate in Path(phase_dir).iterdir():
-        m = PLAN_FILE_RE.match(candidate.name)
-        if m:
-            discovered[m.group(1)] = candidate
-    return discovered
+def _plan_id(plan_file):
+    """gsd-core's id of a phase-relative plan file (planIdFromFile,
+    src/plan-document.cts:332): `03-01-PLAN.md` -> `03-01`, nested
+    `plans/PLAN-04.md` unchanged."""
+    return plan_file.replace("-PLAN.md", "", 1).replace("PLAN.md", "", 1)
 
 
-def collect_all_task_files(phases_root):
+# gsd-core extractCanonicalPlanId tokens (src/core-utils.cts:418-437); JS \d is ASCII.
+_PHASE_TOKEN_RE = re.compile(r"(?:[0-9]{2,}[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE)
+_PLAN_TOKEN_RE = re.compile(r"(?:[0-9]{2}(?![0-9])[A-Z]?|[0-9][A-Z])(?:\.[0-9]+)*", re.IGNORECASE)
+
+
+def summary_candidates(plan_file):
+    """Phase-relative SUMMARY.md names that pair with `plan_file`, mirroring
+    gsd-core's summaryCandidates (src/core-utils.cts:476-500); a parity test
+    pins it to gsd-core's has_summary."""
+    folder, _, base = plan_file.rpartition("/")
+    folder = folder + "/" if folder else ""
+    base = re.sub(r"\.md\Z", "", base, flags=re.IGNORECASE)
+    found = [folder + re.sub("PLAN", "SUMMARY", base, count=1, flags=re.IGNORECASE) + ".md", folder + base + "-SUMMARY.md"]
+    extended = re.match(r"([0-9]+)-PLAN-([0-9]+)", base, re.IGNORECASE)
+    if extended:
+        found.append(f"{folder}{extended[1]}-{extended[2]}-SUMMARY.md")
+    stem = re.sub(r"-PLAN\Z", "", base, flags=re.IGNORECASE)
+    canonical = re.sub(r"-SUMMARY\Z", "", stem, flags=re.IGNORECASE) if stem == base else stem
+    parts = [part for part in canonical.split("-") if part]
+    i = next((k for k, part in enumerate(parts) if _PHASE_TOKEN_RE.fullmatch(part)), None)
+    if i is not None and i + 1 < len(parts) and _PLAN_TOKEN_RE.fullmatch(parts[i + 1]):
+        canonical = f"{parts[i]}-{parts[i + 1]}"
+    if canonical != stem:
+        found.append(f"{folder}{canonical}-SUMMARY.md")
+    return found
+
+
+def _scope_phases(phase_dir):
+    """Every phase gsd-core resolves among phase_dir's sibling directories
+    (its scope's phases/), phase_dir included; other directories are skipped."""
+    for other in sorted(p for p in Path(phase_dir).resolve().parent.iterdir() if p.is_dir()):
+        try:
+            yield resolve_phase(other)
+        except (ValueError, OSError, RuntimeError):
+            continue
+
+
+def collect_all_task_files(phase_dir):
     """Return {beads_id: [file paths]} for every task carrying a <beads-id>,
-    across every `NN-NN-PLAN.md` in every phase directory under phases_root,
-    the phases/ directory of one gsd-core scope (beads-recall technique 1's
-    reverse-lookup index, built once per beads-recall run).
+    across every plan of every phase in phase_dir's scope (beads-recall
+    technique 1's reverse-lookup index, built once per beads-recall run).
 
-    T-02-02: every scanned path comes from listing phases_root, never from
+    T-02-02: every scanned path comes from gsd-core's plan lists, never from
     a raw path component in artifact text.
     """
     index = {}
-    if not phases_root.is_dir():
-        return index
-    for phase_dir in sorted(p for p in phases_root.iterdir() if p.is_dir()):
-        for plan_path in discover_plan_files(phase_dir).values():
+    for phase in _scope_phases(phase_dir):
+        for plan_path in phase.plans().values():
             try:
                 _, _, tasks = parse_plan(plan_path)
             except (OSError, UnicodeDecodeError):
@@ -1366,16 +1417,16 @@ def collect_all_task_files(phases_root):
     return index
 
 
-def resolve_prereq_last_task_id(phase_dir, prereq_plan_id):
+def resolve_prereq_last_task_id(phase, prereq_plan_id):
     """Return the `<beads-id>` of prereq_plan_id's last task, or None when
-    that plan cannot be found among phase_dir's discovered plans or its last
-    task has no id yet.
+    that plan is not among `phase`'s gsd-core plans or its last task has no
+    id yet.
 
     An unresolvable prerequisite is a sequencing fact (the prerequisite plan
     has not been synced yet), not an error -- B6's fail-open posture applies
     to the whole script.
     """
-    plan_path = discover_plan_files(phase_dir).get(prereq_plan_id)
+    plan_path = phase.plans().get(prereq_plan_id)
     if plan_path is None:
         return None
     _, _, tasks = parse_plan(plan_path)
@@ -1586,8 +1637,8 @@ def resolve_milestone_epic(phase):
     legacy_title = f"Milestone {milestone_token}: {legacy_name_m.group(1) if legacy_name_m else ''}"
 
     candidate_ids = []
-    for phase_dir in sorted(p for p in phase.dir.parent.iterdir() if p.is_dir()):
-        for plan_path in discover_plan_files(phase_dir).values():
+    for other in _scope_phases(phase.dir):
+        for plan_path in other.plans().values():
             try:
                 _, plan_frontmatter, _ = parse_plan(plan_path)
             except (OSError, UnicodeDecodeError):
@@ -1937,7 +1988,7 @@ def collect_epic_task_ids(phase_dir, epic_id):
     already-synced issue looks orphaned and gets closed on this sync.
     """
     ids = set()
-    for plan_path in discover_plan_files(phase_dir).values():
+    for plan_path in resolve_phase(phase_dir).plans().values():
         try:
             _, frontmatter, tasks = parse_plan(plan_path)
         except (OSError, UnicodeDecodeError) as exc:
@@ -1972,8 +2023,8 @@ def collect_scope_task_ids(phase_dir, epic_id):
     if not _milestone_scoped(phase_dir):
         return collect_epic_task_ids(phase_dir, epic_id)
     ids = set()
-    for other in sorted(p for p in Path(phase_dir).resolve().parent.iterdir() if p.is_dir()):
-        ids |= collect_epic_task_ids(other, epic_id)
+    for other in _scope_phases(phase_dir):
+        ids |= collect_epic_task_ids(other.dir, epic_id)
     return ids
 
 
@@ -2163,7 +2214,7 @@ def _resolve_completed_task_ids(phase_dir):
     (_task_authority_error, a ValueError distinct from PlanParseError) still
     raises -- that invariant is unrelated to gh-17 and is left unchanged."""
     completed_ids = set()
-    for plan_id, plan_path in discover_plan_files(phase_dir).items():
+    for plan_id, plan_path in resolve_phase(phase_dir).plans().items():
         with _degrade_on_parse_error(phase_dir, plan_path):
             ids, _skipped = find_completed_task_ids(phase_dir, plan_id)
             completed_ids.update(ids)
@@ -2194,9 +2245,10 @@ def _resolve_marked_issue_ids(phase_dir):
     """
     ids = set()
     rejected = 0
-    for plan_id, plan_path in discover_plan_files(phase_dir).items():
-        summary_path = plan_path.with_name(f"{plan_id}-SUMMARY.md")
-        if not summary_path.exists():
+    phase = resolve_phase(phase_dir)
+    for plan_id in phase.plans():
+        summary_path = phase.summary(plan_id)
+        if summary_path is None:
             continue
         if not _is_complete_status(_read_summary_status(summary_path)):
             continue
@@ -2215,17 +2267,22 @@ def _resolve_marked_issue_ids(phase_dir):
     return ids, rejected
 
 
-def _compute_diverged(rows, ordinal_map, completed_ids):
+def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset()):
     """Return (diverged_count, task_status_by_id) (B10/D-04): a row whose id
     is a key in ordinal_map (i.e. a synced task) is diverged when its `bd`
     closed-ness disagrees with task-completion state in either direction. A
     row absent from ordinal_map (no linked task) is skipped entirely -- not
-    counted, not present in task_status_by_id."""
+    counted, not present in task_status_by_id. A task of a `superseded` plan
+    id is never complete and a human closes it: status `superseded`, never
+    diverged."""
     diverged_count = 0
     task_status_by_id = {}
     for row in rows:
         issue_id = str(row.get("id", ""))
         if issue_id not in ordinal_map:
+            continue
+        if ordinal_map[issue_id] in superseded:
+            task_status_by_id[issue_id] = "superseded"
             continue
         task_done = issue_id in completed_ids
         task_status_by_id[issue_id] = "done" if task_done else "incomplete"
@@ -2309,11 +2366,9 @@ def find_completed_task_ids(phase_dir, plan_id):
     yet contributes nothing. Within a complete plan, a task with no <beads-id> (never synced, e.g. a checkpoint task)
     is counted skipped rather than raised.
     """
-    plan_path = discover_plan_files(phase_dir).get(plan_id)
-    if plan_path is None:
-        return [], 0
-    summary_path = plan_path.with_name(f"{plan_id}-SUMMARY.md")
-    if not summary_path.exists():
+    phase = resolve_phase(phase_dir)
+    plan_path, summary_path = phase.plans().get(plan_id), phase.summary(plan_id)
+    if summary_path is None:
         return [], 0
     status = _read_summary_status(summary_path)
     if _is_blocked_status(status):
@@ -2441,7 +2496,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     if phase is None:
         return 0
     phase_dir = phase.dir
-    plan_ids = discover_plan_files(phase_dir)
+    plan_ids = phase.plans()
     completed_ids = set()
     skipped_total = 0
     try:
@@ -2517,11 +2572,11 @@ def _plan_authority_error(plan_path):
 
 def _milestone_authority_error(phase):
     """Return the first invalid plan authority scanned by milestone epic lookup."""
-    for phase_dir in sorted(path for path in phase.dir.parent.iterdir() if path.is_dir()):
-        for plan_path in discover_plan_files(phase_dir).values():
+    for other in _scope_phases(phase.dir):
+        for plan_path in other.plans().values():
             authority_error = _plan_authority_error(plan_path)
             if authority_error:
-                return f"{phase_dir.name}/{plan_path.name}: {authority_error}"
+                return f"{other.dir.name}/{plan_path.name}: {authority_error}"
     return None
 
 
@@ -2579,7 +2634,29 @@ def _atomic_write_text(path, content):
         raise
 
 
-def create_issues(plan_arg, allow_strip=None):
+def _plan_phase_dir(plan_path):
+    """Phase directory of a plan file: its parent, or the grandparent in
+    gsd-core's nested plans/ layout."""
+    return plan_path.parent.parent if plan_path.parent.name == "plans" else plan_path.parent
+
+
+def sync_phase(phase_arg, ws=None):
+    """`create-issues <phase>` (plan:post): sync each live plan in gsd-core
+    wave order with allow_strip=False, so a phase-wide run never strips a
+    task body. Superseded plans are skipped. Returns the worst exit code."""
+    phase = _verb_phase(phase_arg, "create-issues", ws)
+    if phase is None:
+        return 0
+    try:
+        superseded = phase.superseded()
+        live = [path for plan_id, path in phase.plans().items() if plan_id not in superseded]
+    except ValueError as exc:
+        print(f"create-issues: {_sanitize_notice_value(str(exc), 200)} -- skipped")
+        return 0
+    return max([create_issues(path, False, phase) for path in live], default=0)
+
+
+def create_issues(plan_arg, allow_strip=None, phase=None):
     """`allow_strip=False` keeps every `<task>` body in PLAN.md (gh-2).
     `strip_task_bodies` is a deliberate,
     destructive migration: it moves the ONLY copy of a task's content into a bd
@@ -2592,7 +2669,7 @@ def create_issues(plan_arg, allow_strip=None):
     explicit CLI may strip without a local execute-plan patch gate.
     """
     plan_path = Path(plan_arg).resolve()
-    phase = _verb_phase(plan_path.parent, "create-issues")
+    phase = _verb_phase(phase or _plan_phase_dir(plan_path), "create-issues")
     if phase is None:
         return 0
     if allow_strip is None:
@@ -2642,7 +2719,7 @@ def create_issues(plan_arg, allow_strip=None):
         if tracker_ids[0] != expected:
             return _fail_task_preflight(task, f"expected {expected!r}, found {tracker_ids[0]!r}")
 
-    for sibling_path in discover_plan_files(plan_path.parent).values():
+    for sibling_path in phase.plans().values():
         if sibling_path.resolve() == plan_path:
             continue
         authority_error = _plan_authority_error(sibling_path)
@@ -2854,7 +2931,7 @@ def create_issues(plan_arg, allow_strip=None):
             children = []
         try:
             current_ids = {tid for tid in task_ids if tid} | collect_scope_task_ids(
-                plan_path.parent, epic_id
+                phase.dir, epic_id
             )
         except PlanParseError as exc:
             # A plan whose ids are unknown makes its issues look orphaned.
@@ -2874,7 +2951,7 @@ def create_issues(plan_arg, allow_strip=None):
 
     prereq_last_ids = []
     for prereq_id in parse_depends_on(frontmatter):
-        last_id = resolve_prereq_last_task_id(plan_path.parent, prereq_id)
+        last_id = resolve_prereq_last_task_id(phase, prereq_id)
         if last_id is None:
             print(
                 f"prerequisite plan {_sanitize_notice_value(prereq_id)} not yet synced -- "
@@ -3195,7 +3272,7 @@ def beads_recall(phase_dir_arg, ws=None):
         phase_mentions = []
     folded_phase_mentions = [token.casefold() for token in phase_mentions]
     try:
-        files_index = collect_all_task_files(phase_dir.parent)
+        files_index = collect_all_task_files(phase_dir)
     except (OSError, ValueError) as exc:  # PlanParseError is a ValueError
         reason = f"a plan could not be read for the file index: {exc}"
         _write_beads_recall_failure(phase, reason)
@@ -3244,7 +3321,7 @@ def resolve_phase_epic(phase_dir):
     for an unsafe id -- returning None would read as "never synced" and make
     a caller create a duplicate epic or delete the BEADS.md gate artifact
     without saying why."""
-    for plan_path in discover_plan_files(phase_dir).values():
+    for plan_path in resolve_phase(phase_dir).plans().values():
         try:
             with _degrade_on_parse_error(phase_dir, plan_path):
                 _, frontmatter, _ = parse_plan(plan_path)
@@ -3284,7 +3361,7 @@ def _resolve_task_ordinal_map(phase_dir, degraded=None):
     could not be read or parsed is skipped; its name is appended to
     `degraded` (when given) so a caller can tell the map is incomplete."""
     mapping = {}
-    for ordinal, plan_path in discover_plan_files(phase_dir).items():
+    for ordinal, plan_path in resolve_phase(phase_dir).plans().items():
         try:
             with _degrade_on_parse_error(phase_dir, plan_path):
                 _, _, tasks = parse_plan(plan_path)
@@ -3670,7 +3747,7 @@ def regenerate_beads_md(phase_dir_arg, ws=None):
     blocking_open = open_count + unmapped_open
 
     completed_ids = _resolve_completed_task_ids(phase_dir)
-    diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids)
+    diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids, phase.superseded())
     if degraded_plans:
         # A plan that failed to parse hides its issues from ordinal_map, and
         # _compute_diverged skips them: the count is an undercount. The row
@@ -3914,7 +3991,7 @@ def render_status_mapping(phase_dir_arg, ws=None):
 
     ordinal_map = _resolve_task_ordinal_map(phase_dir)
     completed_ids = _resolve_completed_task_ids(phase_dir)
-    _diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids)
+    _diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids, phase.superseded())
     table_rows = rows
     if _milestone_scoped(phase_dir):
         table_rows = [r for r in rows if r.get("id") in ordinal_map]
@@ -3930,7 +4007,7 @@ def render_status_mapping(phase_dir_arg, ws=None):
     bd_side_orphans = [(row, None) for row in rows if row.get("id") not in current_ids]
 
     task_side_orphans = []
-    for plan_path in discover_plan_files(phase_dir).values():
+    for plan_path in resolve_phase(phase_dir).plans().values():
         try:
             with _degrade_on_parse_error(phase_dir, plan_path):
                 _, _, tasks = parse_plan(plan_path)
@@ -4008,7 +4085,7 @@ def render_wave_status_block(phase_dir_arg, plan_ids, ws=None):
     phase_dir = phase.dir
     beads_md_path = phase_dir / f"{phase.padded}-BEADS.md"
 
-    discovered = discover_plan_files(phase_dir)
+    discovered = resolve_phase(phase_dir).plans()
     wanted_ids = []
     for plan_id in plan_ids:
         plan_path = discovered.get(plan_id)
@@ -4232,9 +4309,11 @@ def _main(argv):
     phase_p.add_argument("--ws")
     phase_p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     create_p = sub.add_parser(
-        "create-issues", help="Sync a PLAN.md's tasks into bd issues under a phase epic"
+        "create-issues",
+        help="Sync a PLAN.md's tasks, or every live plan of a phase (never strips), into bd issues under a phase epic",
     )
-    create_p.add_argument("plan_path")
+    create_p.add_argument("plan_path", metavar="PLAN.md|phase-dir|phase-number")
+    create_p.add_argument("--ws")
     resolver_p = sub.add_parser(
         "resolve-task-content",
         help="Resolve one Beads issue into gsd-core task content",
@@ -4302,15 +4381,18 @@ def _main(argv):
     # verb without a path argument (status, migrate-todos,
     # resolve-task-content) falls back to the process cwd, not to "unpinned".
     # A phase number pins the cwd's project, where gsd-core resolves it too.
+    plan_file = getattr(args, "plan_path", None) and Path(args.plan_path).is_file()
     _set_bd_root(
         args.phase_dir if getattr(args, "phase_dir", None)
-        else Path(args.plan_path).resolve().parent if getattr(args, "plan_path", None)
-        else None
+        else _plan_phase_dir(Path(args.plan_path).resolve()) if plan_file
+        else getattr(args, "plan_path", None)
     )
     if args.command == "resolve-task-content":
         return resolve_task_content(args.issue_id)
     if args.command == "create-issues":
-        return create_issues(args.plan_path)
+        if plan_file:
+            return create_issues(args.plan_path)
+        return sync_phase(args.plan_path, args.ws)
     if args.command == "close-wave":
         return close_wave(args.phase_dir, args.plan_ids, args.ws)
     if args.command == "wave-status-block":

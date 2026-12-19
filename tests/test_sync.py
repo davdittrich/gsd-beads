@@ -513,29 +513,16 @@ class TestDecimalPhase(unittest.TestCase):
 
     # -- Precision -------------------------------------------------------
 
-    def test_plan_file_re_distinguishes_10_1_from_10_10(self):
-        self.assertEqual(sync.PLAN_FILE_RE.match("10.10-01-PLAN.md").group(1), "10.10-01")
-        self.assertEqual(sync.PLAN_FILE_RE.match("10.1-01-PLAN.md").group(1), "10.1-01")
-
-    def test_discover_plan_files_keeps_10_1_and_10_10_distinct(self):
+    @unittest.skipUnless(_gsd_tools_path(), "gsd-core not installed")
+    def test_phase_plans_keep_10_1_and_10_10_distinct(self):
         with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = Path(tmp)
-            (phase_dir / "10.1-01-PLAN.md").write_text("", encoding="utf-8")
-            (phase_dir / "10.10-01-PLAN.md").write_text("", encoding="utf-8")
-            discovered = sync.discover_plan_files(phase_dir)
-        self.assertEqual(set(discovered), {"10.1-01", "10.10-01"})
-
-    # -- Ordering --------------------------------------------------------
-
-    def test_discover_plan_files_sorted_ordering(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = Path(tmp)
-            for name in ("01-01-PLAN.md", "01.5-01-PLAN.md", "02-01-PLAN.md"):
-                (phase_dir / name).write_text("", encoding="utf-8")
-            first = sorted(sync.discover_plan_files(phase_dir))
-            second = sorted(sync.discover_plan_files(phase_dir))
-        self.assertEqual(first, ["01-01", "01.5-01", "02-01"])
-        self.assertEqual(first, second)
+            plans = {}
+            for name, plan in (("10.1-a", "10.1-01-PLAN.md"), ("10.10-b", "10.10-01-PLAN.md")):
+                phase_dir = Path(tmp) / ".planning" / "phases" / name
+                phase_dir.mkdir(parents=True)
+                (phase_dir / plan).write_text("", encoding="utf-8")
+                plans[name] = sorted(sync.resolve_phase(phase_dir).plans())
+        self.assertEqual(plans, {"10.1-a": ["10.1-01"], "10.10-b": ["10.10-01"]})
 
     # -- Repository-history fixtures (ROADMAP.md Success Criterion 6) ----
 
@@ -551,11 +538,6 @@ class TestDecimalPhase(unittest.TestCase):
             )
             self.assertIn("Phase 10.1:", sync.get_phase_header(roadmap, "10.1"))
             self.assertIn("Phase 11.1:", sync.get_phase_header(roadmap, "11.1"))
-        for filename, expected_key in (("10.1-01-PLAN.md", "10.1-01"), ("11.1-02-PLAN.md", "11.1-02")):
-            with self.subTest(filename=filename):
-                m = sync.PLAN_FILE_RE.match(filename)
-                self.assertIsNotNone(m)
-                self.assertEqual(m.group(1), expected_key)
 
     # -- Idempotency -------------------------------------------------------
 
@@ -2729,30 +2711,27 @@ class TestDependencyMapping(unittest.TestCase):
         # No depends_on key at all -- neither regex matches -- must stay [].
         self.assertEqual(sync.parse_depends_on("wave: 1\n"), [])
 
+    @staticmethod
+    def _prereq_last_id(fixture, plan_id):
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_dir = Path(tmp) / ".planning" / "phases" / "01-x"
+            phase_dir.mkdir(parents=True)
+            (phase_dir / "01-01-PLAN.md").write_text(
+                (FIXTURES_DIR / fixture).read_text(encoding="utf-8"), encoding="utf-8"
+            )
+            return sync.resolve_prereq_last_task_id(sync.resolve_phase(phase_dir), plan_id)
+
+    @unittest.skipUnless(_gsd_tools_path(), "gsd-core not installed")
     def test_resolve_prereq_last_task_id_finds_prerequisite_plans_last_task(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = Path(tmp)
-            (phase_dir / "01-01-PLAN.md").write_text(
-                (FIXTURES_DIR / "plan-synced.md").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            last_id = sync.resolve_prereq_last_task_id(phase_dir, "01-01")
-        self.assertEqual(last_id, "tracer-f5x.2")
+        self.assertEqual(self._prereq_last_id("plan-synced.md", "01-01"), "tracer-f5x.2")
 
+    @unittest.skipUnless(_gsd_tools_path(), "gsd-core not installed")
     def test_resolve_prereq_last_task_id_returns_none_for_unsynced_prerequisite(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = Path(tmp)
-            (phase_dir / "01-01-PLAN.md").write_text(
-                (FIXTURES_DIR / "plan-single.md").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            last_id = sync.resolve_prereq_last_task_id(phase_dir, "01-01")
-        self.assertIsNone(last_id)
+        self.assertIsNone(self._prereq_last_id("plan-single.md", "01-01"))
 
+    @unittest.skipUnless(_gsd_tools_path(), "gsd-core not installed")
     def test_resolve_prereq_last_task_id_rejects_unmatched_plan_id(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            last_id = sync.resolve_prereq_last_task_id(Path(tmp), "99-99")
-        self.assertIsNone(last_id)
+        self.assertIsNone(self._prereq_last_id("plan-single.md", "99-99"))
 
     @mock.patch("subprocess.run")
     def test_apply_dependency_edges_invokes_bd_dep_add_with_depends_on_flag(self, mock_run):
