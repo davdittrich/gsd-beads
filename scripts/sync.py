@@ -2573,10 +2573,11 @@ def find_completed_task_ids(plan_path, summary_path):
     return ids, skipped
 
 
-def filter_open_ids(ids, phase, epic_id):
+def filter_open_ids(ids, phase, epic_id, owned=True):
     """Return the subset of `ids` bd still reports as not-closed and that
     `phase` owns (Phase.foreign with `epic_id`); each refused id prints one
-    line for manual repair.
+    line for manual repair. `owned=False` skips the ownership check: a
+    `resolves_issues` marker is explicit intent to close any open issue.
 
     One `bd list --id ... --status ...` query for the whole batch (never one
     `bd show` per id) is the "explicit status filter" idempotency check: an
@@ -2608,7 +2609,7 @@ def filter_open_ids(ids, phase, epic_id):
     # .get("id", "") for a malformed/missing key, never bare indexing.
     open_ids = set()
     for row in rows:
-        reason = phase.foreign(row, epic_id)
+        reason = phase.foreign(row, epic_id) if owned else None
         if reason:
             print(f"refused: {_sanitize_notice_value(row.get('id', ''))} is not this phase's issue "
                   f"({_sanitize_notice_value(reason, 200)}) -- repair the binding by hand")
@@ -2718,9 +2719,9 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
     # distinguishable in bd's audit trail. `.beads/` is untracked, so that
     # trail is the only forensic handle on a wrong close.
     marked_ids, rejected = _resolve_marked_issue_ids(phase)
-    marked_ids -= set(completed_ids)
+    marked_ids -= set(to_close)
     try:
-        marked_to_close = filter_open_ids(sorted(marked_ids), phase, epic_id)
+        marked_to_close = filter_open_ids(sorted(marked_ids), phase, epic_id, owned=False)
     except BdTransientError:
         _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0

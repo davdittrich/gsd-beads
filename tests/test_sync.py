@@ -5082,6 +5082,21 @@ status: complete
 {body}"""
 
 
+def _with_foreign_row(side_effect, foreign_id):
+    """`side_effect` whose `bd list --id` rows key `foreign_id` to phase 02."""
+    def _wrapped(argv, **kwargs):
+        result = side_effect(argv, **kwargs)
+        if argv[:3] == ["bd", "list", "--id"]:
+            rows = json.loads(result.stdout)
+            for row in rows:
+                if row["id"] == foreign_id:
+                    row["labels"] = ["gsd-key:02-01-t1"]
+            return _completed(0, stdout=json.dumps(rows))
+        return result
+
+    return _wrapped
+
+
 class TestResolvesIssuesMarker(unittest.TestCase):
     """bd gsd-beads-72u: `resolves_issues:` in a completed plan's SUMMARY.md
     frontmatter is the only way `reconcile_stale_closed` can reach a
@@ -5204,8 +5219,23 @@ class TestResolvesIssuesMarker(unittest.TestCase):
         self.assertIn("rejected 5", captured.getvalue())
 
     @mock.patch("subprocess.run")
+    def test_marker_closes_another_phases_keyed_issue(self, mock_run):
+        mock_run.side_effect = _with_foreign_row(_make_close_wave_bd_side_effect(), "gsd-beads-he1")
+        with tempfile.TemporaryDirectory() as tmp:
+            phase_dir = _write_wave_workspace(Path(tmp), [("01-07", _no_beads_id_plan_text("07"), True)])
+            (phase_dir / "01-07-SUMMARY.md").write_text(
+                _summary_with_frontmatter('resolves_issues: ["gsd-beads-he1"]\n'), encoding="utf-8"
+            )
+            exit_code = sync.reconcile_stale_closed(str(phase_dir))
+
+        self.assertEqual(exit_code, 0)
+        (close,) = self._close_argvs(mock_run)
+        self.assertEqual(close[2:close.index("--reason")], ["gsd-beads-he1"])
+
+    @mock.patch("subprocess.run")
     def test_id_both_task_beads_id_and_marker_appears_exactly_once(self, mock_run):
-        mock_run.side_effect = _make_close_wave_bd_side_effect()
+        # The row is another phase's: the binding close refuses it, the marker closes it.
+        mock_run.side_effect = _with_foreign_row(_make_close_wave_bd_side_effect(), "tracer-wave1.1")
         with tempfile.TemporaryDirectory() as tmp:
             plan_a = (FIXTURES_DIR / "plan-wave-a.md").read_text(encoding="utf-8")
             phase_dir = _write_wave_workspace(Path(tmp), [("01-04", plan_a, True)])
@@ -5216,10 +5246,9 @@ class TestResolvesIssuesMarker(unittest.TestCase):
             exit_code = sync.reconcile_stale_closed(str(phase_dir))
 
         self.assertEqual(exit_code, 0)
-        all_closed = [
-            i for argv in self._close_argvs(mock_run) for i in argv[2:argv.index("--reason")]
-        ]
-        self.assertEqual(all_closed.count("tracer-wave1.1"), 1)
+        closing = [argv for argv in self._close_argvs(mock_run) if "tracer-wave1.1" in argv]
+        self.assertEqual(len(closing), 1)
+        self.assertIn("resolves_issues marker", closing[0][-1])
 
     @mock.patch("subprocess.run")
     def test_marker_close_uses_own_reason_distinct_from_phase_wide_reconciliation(
