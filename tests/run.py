@@ -1,6 +1,7 @@
 """Run the unit suite in parallel, stdlib only (N5): one `python3 -m
 unittest` process per test class, at most N at a time. Prints the full
-output of each class that failed or skipped, then one total. Exits non-zero
+output of each class that failed or whose summary carries counts (skips,
+expected failures), then one total. Exits non-zero
 when any class fails.
 
 Usage: python3 tests/run.py [N]   (default N: CPU count)
@@ -37,7 +38,7 @@ def main():
     for result in results:
         count = re.search(r"^Ran (\d+) test", result.stderr, re.MULTILINE)
         ran += int(count[1]) if count else 0
-        if result.returncode or "skipped=" in result.stderr:
+        if result.returncode or re.search(r"^(OK|FAILED) \(", result.stderr, re.MULTILINE):
             sys.stdout.write(result.stdout)
             sys.stderr.write(result.stderr)
     failed = sum(1 for result in results if result.returncode)
