@@ -99,6 +99,15 @@ class TestPlanSource(unittest.TestCase):
         self.assertIn(f"| {issue} |", out)
         self.assertIn("plans/PLAN-01.md", out)
 
+    def test_wave_close_refreshes_beads_md_for_the_gate(self):
+        self.bd_init()
+        self.write("03-01-PLAN.md", plan("Only task"))
+        self.assertEqual(self.run_main("create-issues", "3")[0], 0)
+        self.assertEqual(self.run_main("regenerate-beads-md", "3")[0], 0)
+        self.write("03-01-SUMMARY.md", SUMMARY)
+        self.run_main("reconcile-stale-closed", "3")
+        self.assertEqual(self.run_main("ship-gate", str(self.phase))[0], 0)
+
     def test_superseded_plan_never_counts_complete(self):
         self.bd_init()
         old = self.write("03-02-PLAN.md", plan("Old task", status="superseded"))

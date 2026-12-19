@@ -18,6 +18,7 @@ import json
 import os
 import re
 import secrets
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2630,6 +2631,7 @@ def close_wave(phase_dir_arg, plan_ids, ws=None):
         f"Closed {len(to_close)} issue(s) across {len(plan_ids)} plan(s) ({per_plan}); "
         f"skipped {skipped_total} task(s) (no beads-id or plan not complete)"
     )
+    _refresh_beads_md(phase, "close-wave")
     return 0
 
 
@@ -2697,6 +2699,7 @@ def reconcile_stale_closed(phase_dir_arg, ws=None):
         f"skipped {skipped_total} task(s) (no beads-id or plan not complete); "
         f"closed {len(marked_to_close)} marker issue(s), rejected {rejected}"
     )
+    _refresh_beads_md(phase, "reconcile-stale-closed")
     return 0
 
 
@@ -4123,14 +4126,25 @@ def close_phase_epic(phase_dir_arg, ws=None):
     else:
         print(f"close-phase-epic: closed epic {epic_id}")
         # BEADS.md was generated while the epic was open; refresh it so the
-        # file on disk matches bd. A failure here changes nothing about the close.
-        try:
-            refreshed = regenerate_beads_md(phase)
-        except (ValueError, *_BD_CALL_ERRORS):
-            refreshed = 1
-        if refreshed != 0:
-            print("close-phase-epic: BEADS.md refresh after close failed -- run regenerate-beads-md")
+        # file on disk matches bd.
+        _refresh_beads_md(phase, "close-phase-epic")
     return 0
+
+
+def _refresh_beads_md(phase, label):
+    """Regenerate BEADS.md after a close so the ship gate reads live counts.
+    A failure prints one note naming the remedy and changes nothing else."""
+    try:
+        refreshed = regenerate_beads_md(phase)
+    except (ValueError, *_BD_CALL_ERRORS):
+        refreshed = 1
+    if refreshed != 0:
+        print(f"{label}: BEADS.md refresh after close failed -- run {_regenerate_command(phase)}")
+
+
+def _regenerate_command(phase):
+    """The command that rewrites `phase`'s BEADS.md: the ship gate's remedy."""
+    return shlex.join(["python3", "-I", str(Path(__file__).resolve()), "regenerate-beads-md", str(phase.dir)])
 
 
 def _phase_blocker(phase, message, shown=None, file=None):
@@ -4392,7 +4406,8 @@ def ship_gate(phase_dir_arg, ws=None):
         if fields.get(key) != "0":
             print(
                 f"ship-gate: BEADS.md missing, not generated, or {key} is not 0 "
-                f"(got {_sanitize_notice_value(fields.get(key))!r})",
+                f"(got {_sanitize_notice_value(fields.get(key))!r}); if bd is clean, "
+                f"refresh it: {_regenerate_command(phase)}",
                 file=sys.stderr,
             )
             return 1
@@ -4422,7 +4437,7 @@ def _live_beads_problem(phase):
     if counts is None:
         return problem
     if counts.blocking_open or counts.diverged:
-        return f"blocking_open={counts.blocking_open}, diverged={counts.diverged}; refresh BEADS.md"
+        return f"blocking_open={counts.blocking_open}, diverged={counts.diverged}"
     return None
 
 
