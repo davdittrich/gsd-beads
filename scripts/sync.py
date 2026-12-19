@@ -4392,7 +4392,7 @@ def ship_gate(phase_dir_arg, ws=None):
     _gsd_tools_argv.cache_clear()
     try:
         phase = resolve_phase(phase_dir_arg, ws)
-        if not read_beads_enabled(phase) or phase.padded in phase.config("legacy_phases", []):
+        if not read_beads_enabled(phase) or _legacy(phase):
             return 0
     except (ValueError, OSError, RuntimeError) as exc:
         print(f"ship-gate: phase or config not resolved ({_sanitize_notice_value(exc)})", file=sys.stderr)
@@ -4419,6 +4419,42 @@ def ship_gate(phase_dir_arg, ws=None):
         print(f"ship-gate: live bd not clean ({_sanitize_notice_value(problem, 200)})", file=sys.stderr)
         return 1
     return 0
+
+
+def _legacy(phase):
+    """True when `phase` is listed in its scope's `beads.legacy_phases`."""
+    return phase.padded in phase.config("legacy_phases", [])
+
+
+def ship_recheck(phase_dir_arg, ws=None):
+    """ship:pre after the gate (beads-status step 2c; CLI `ship-override`):
+    issues opened since the gate read BEADS.md are unseen, so regenerate it.
+    Silent for a legacy phase or counts of 0. Else, with `beads.ship_gate`
+    false, record the bypass (`ship_override`); otherwise print SHIP BLOCKED
+    and exit 1. Config is read in the phase's own scope."""
+    phase = _verb_phase(phase_dir_arg, "ship-override", ws)
+    if phase is None:
+        return 0
+    try:
+        if _legacy(phase):
+            return 0
+        gate_on = phase.config("ship_gate", True) is not False
+    except ValueError as exc:
+        print(f"SHIP BLOCKED: beads config not resolved ({_sanitize_notice_value(exc)}). Do not push or create a PR.")
+        return 1
+    regenerate_beads_md(phase)
+    fields = _read_beads_md_frontmatter(phase)
+    counts = {k: fields.get(k, "unknown") for k in ("blocking_open", "diverged")}
+    if set(counts.values()) == {"0"}:
+        return 0
+    if not gate_on:
+        return ship_override(phase)
+    print(
+        f"SHIP BLOCKED: beads reports blocking_open={_sanitize_notice_value(counts['blocking_open'])} "
+        f"diverged={_sanitize_notice_value(counts['diverged'])} since the gate read BEADS.md. "
+        "Do not push or create a PR; resolve them and rerun the ship."
+    )
+    return 1
 
 
 def _live_beads_problem(phase):
@@ -4586,7 +4622,7 @@ def _main(argv):
     wave_status_p.add_argument("plan_ids", nargs="+")
     ship_override_p = sub.add_parser(
         "ship-override",
-        help="Record a beads.ship_gate=false bypass via a git trailer plus a best-effort bd comment (D-05)",
+        help="ship:pre re-check: regenerate BEADS.md; nonzero counts block the ship, or with beads.ship_gate=false record the bypass (git trailer, best-effort bd comment; D-05)",
         parents=[phase_p],
     )
     ship_gate_p = sub.add_parser(
@@ -4639,7 +4675,7 @@ def _main(argv):
         "regenerate-beads-md": regenerate_beads_md,
         "close-phase-epic": close_phase_epic,
         "reconcile-report": reconcile_report,
-        "ship-override": ship_override,
+        "ship-override": ship_recheck,
         "ship-gate": ship_gate,
         "status": render_status_mapping,
     }[args.command]

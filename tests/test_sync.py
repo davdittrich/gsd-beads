@@ -7365,12 +7365,6 @@ class TestShipPreGenericDispatch(unittest.TestCase):
         self.assertEqual(status(payload.get("skippedHooks", [])), [])
         self.assertEqual(len(status(payload["activeHooks"])), 1)
 
-    def test_ship_step_checks_legacy_phases_before_blocking(self):
-        text = (Path(__file__).resolve().parents[1] / "skills/beads-status/SKILL.md").read_text(encoding="utf-8")
-        step = text[text.index("## Step 2c"):]
-        self.assertLess(step.index("beads.legacy_phases"), step.index("SHIP BLOCKED"))
-        self.assertLess(step.index("beads.legacy_phases"), step.index("Step 2b's command"))
-
     @unittest.skipUnless(
         _gsd_tools_path() is not None and shutil.which("node") is not None,
         "gsd-tools.cjs / node not found",
@@ -11580,17 +11574,37 @@ class TestShipPreLiveRecheck(unittest.TestCase):
         start = text.index("## Step 2c")
         return text[start:text.index("## Step 2e", start)]
 
-    def test_regenerates_before_reading_or_recording(self):
+    def test_step_reads_config_only_through_sync_py(self):
         section = self._step_2c()
-        self.assertIn("Step 2b", section)
-        self.assertLess(section.index("Step 2b"), section.index("ship-override <phase directory>"))
+        self.assertIn("ship-override <phase directory>", section)
+        self.assertNotIn("gsd_run", section)
+        self.assertNotIn("config-get", section)
 
     def test_blocks_the_ship_on_fresh_nonzero_counts(self):
         section = self._step_2c()
-        self.assertIn("SHIP BLOCKED", section)
-        self.assertIn("unknown", section)
-        self.assertIn("Do not push", section)
-        self.assertLess(section.index("SHIP BLOCKED"), section.index("ship-override <phase directory>"))
+        for text in ("SHIP BLOCKED", "unknown", "do not push"):
+            self.assertIn(text, section)
+
+    def _recheck(self, fields, ship_gate=True):
+        phase = mock.Mock(padded="01", config=lambda key, default: {"legacy_phases": [], "ship_gate": ship_gate}[key])
+        out = io.StringIO()
+        with mock.patch.object(sync, "_verb_phase", return_value=phase), \
+             mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen, \
+             mock.patch.object(sync, "_read_beads_md_frontmatter", return_value=fields), \
+             mock.patch.object(sync, "ship_override", return_value=0) as override, \
+             contextlib.redirect_stdout(out):
+            rc = sync.ship_recheck("01")
+        regen.assert_called_once_with(phase)
+        return rc, out.getvalue(), override.call_count
+
+    def test_recheck_is_silent_on_fresh_zero_counts(self):
+        self.assertEqual(self._recheck({"blocking_open": "0", "diverged": "0"}), (0, "", 0))
+
+    def test_recheck_blocks_or_records_on_nonzero_counts(self):
+        rc, out, overrides = self._recheck({"blocking_open": "2", "diverged": "0"})
+        self.assertEqual((rc, overrides), (1, 0))
+        self.assertIn("SHIP BLOCKED: beads reports blocking_open=2 diverged=0", out)
+        self.assertEqual(self._recheck({"blocking_open": "2"}, ship_gate=False), (0, "", 1))
 
 
 class TestPhaseArgResolution(unittest.TestCase):

@@ -78,19 +78,8 @@ It rewrites `BEADS.md` from live `bd` state, recomputing `blocking_open` and `di
 
 ## Step 2c -- ship:pre: re-check live state, record an override
 
-The ship gate already compared `BEADS.md` with live `bd`; issues opened since then are
-unseen. First read `beads.legacy_phases` (`gsd_run query config-get beads.legacy_phases --default '[]'`). A phase listed there is
-exempt: print nothing and stop. For any other phase, run Step 2b's command, which regenerates
-`BEADS.md` from live `bd`. Then read
-`{padded_phase}-BEADS.md`'s `blocking_open` and `diverged` frontmatter and `beads.ship_gate`
-(`gsd_run query config-get beads.ship_gate --default true`). A field counts as nonzero when it is not `0` (`unknown` counts).
-
-- `beads.ship_gate` is not `false` and a field is nonzero: print `SHIP BLOCKED: beads reports
-  blocking_open=<n> diverged=<n> since the gate read BEADS.md. Do not push or create a PR; resolve
-  them and rerun the ship.` Then stop. If HEAD is already pushed, the notice is advisory.
-- `beads.ship_gate` is `false` and a field is nonzero: run the call below and report its summary
-  (the git trailer, and the bd comment outcome or skip notice).
-- Otherwise print nothing.
+The ship gate cannot see issues opened after it read `BEADS.md`. Run one Bash call with the
+phase:
 
 ```bash
 _B="${GSD_HOME:-${HOME:-}}"
@@ -106,6 +95,13 @@ if [ ! -f "$SYNC_PY" ]; then
 fi
 python3 -I "$SYNC_PY" ship-override <phase directory>
 ```
+
+It reads `beads.legacy_phases` and `beads.ship_gate` in the phase's own scope and regenerates
+`BEADS.md`. It prints nothing for a legacy phase or when `blocking_open` and `diverged` are both
+`0`. A nonzero or `unknown` count (a missing `BEADS.md` counts as `unknown`) prints
+`SHIP BLOCKED: ...` unless `beads.ship_gate` is `false`: then do not push or create a PR, and stop.
+If HEAD is already pushed, the notice is advisory. With `beads.ship_gate` `false` it records the
+bypass instead. Report its stdout (the Git trailer, and the bd comment outcome or skip notice).
 
 ## Step 2e -- bare invocation: on-demand status
 

@@ -132,6 +132,22 @@ class TestPhaseScope(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertTrue((phase / "03-BEADS-RECALL.md").is_file(), out)
 
+    def test_ship_recheck_reads_ws_legacy_phases(self):
+        self.write("config.json", json.dumps({"beads": {"legacy_phases": ["99"]}}))
+        self.write("workstreams/w/config.json", json.dumps({"beads": {"legacy_phases": ["03"]}}))
+        phase = self.phase("workstreams/w/phases/03-x")
+        rc, out = self.run_main("ship-override", str(phase))
+        self.assertEqual((rc, out), (0, ""))
+
+    def test_ship_recheck_reads_ws_ship_gate(self):
+        self.write("workstreams/w/config.json", json.dumps({"beads": {"ship_gate": False}}))
+        phase = self.phase("workstreams/w/phases/03-x")
+        _, out = self.run_main("ship-override", str(phase))
+        self.assertNotIn("SHIP BLOCKED", out)
+        self.assertIn("ship-override: BEADS.md missing or incomplete", out)
+        _, out = self.run_main("ship-override", str(self.phase("phases/03-y")))
+        self.assertIn("SHIP BLOCKED: beads reports blocking_open=unknown diverged=unknown", out)
+
     def test_status_without_arg_prints_usage(self):
         with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
             self.run_main("status")
