@@ -1,0 +1,133 @@
+"""gh#40: every phase verb resolves its phase, scope, config and STATE.md
+through gsd-core (`gsd-tools init execute-phase`, `config-get beads.<key>`).
+Runs the real gsd-core CLI; skipped without one, except under CI."""
+import contextlib
+import io
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "scripts"))
+import sync  # noqa: E402
+
+GSD_TOOLS = Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude"))) / "gsd-core" / "bin" / "gsd-tools.cjs"
+needs_gsd = unittest.skipUnless(GSD_TOOLS.is_file() or os.environ.get("CI"), "gsd-core not installed")
+STATE = "---\nmilestone: v1\n---\n\n### Blockers/Concerns\n"
+
+
+@needs_gsd
+class TestPhaseScope(unittest.TestCase):
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="phase-scope-")).resolve()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.planning = self.root / ".planning"
+
+    def write(self, rel, text):
+        path = self.planning / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def phase(self, rel):
+        path = self.planning / rel
+        path.mkdir(parents=True)
+        return path
+
+    def run_main(self, *argv, env=None):
+        out = io.StringIO()
+        prev = Path.cwd()
+        os.chdir(self.root)
+        try:
+            with mock.patch.object(sync, "bd_available", return_value=False), \
+                 mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out):
+                rc = sync.main(list(argv))
+        finally:
+            os.chdir(prev)
+        return rc, out.getvalue()
+
+    def test_recall_accepts_phase_number(self):
+        phase = self.phase("phases/03-x")
+        rc, _ = self.run_main("beads-recall", "3")
+        self.assertEqual(rc, 0)
+        self.assertTrue((phase / "03-BEADS-RECALL.md").is_file())
+
+    def test_unknown_or_ambiguous_phase_prints_skip_line(self):
+        a, b = self.phase("phases/03-a"), self.phase("phases/03-b")
+        for number in ("3", "9"):
+            rc, out = self.run_main("beads-recall", number)
+            self.assertEqual(rc, 0)
+            self.assertEqual(len(out.splitlines()), 1, out)
+            self.assertIn("skipped", out)
+        self.assertEqual(list(a.iterdir()) + list(b.iterdir()), [])
+
+    def test_ship_gate_blocks_ws_enabled_root_disabled(self):
+        self.write("config.json", json.dumps({"beads": {"enabled": False}}))
+        self.write("workstreams/w/config.json", json.dumps({"beads": {"enabled": True}}))
+        phase = self.phase("workstreams/w/phases/03-x")
+        rc, _ = self.run_main("ship-gate", str(phase))
+        self.assertEqual(rc, 1)
+
+    def test_ws_partial_config_inherits_root_enabled_false(self):
+        self.write("config.json", json.dumps({"beads": {"enabled": False}}))
+        self.write("workstreams/w/config.json", json.dumps({"beads": {"epic_per": "milestone"}}))
+        phase = self.phase("workstreams/w/phases/03-x")
+        rc, out = self.run_main("beads-recall", str(phase))
+        self.assertEqual(rc, 0)
+        self.assertIn("skipped", out)
+        self.assertEqual(list(phase.iterdir()), [])
+
+    def test_config_get_failure_blocks_gate(self):
+        self.write("config.json", json.dumps({"beads": {"enabled": False}}))
+        phase = self.phase("phases/03-x")
+        fake = self.root / "rt" / "gsd-core" / "bin" / "gsd-tools.cjs"
+        fake.parent.mkdir(parents=True)
+        fake.write_text(
+            "const a = process.argv.slice(2);\n"
+            "if (a[0] === 'config-get') process.exit(1);\n"
+            f"const r = require('child_process').spawnSync(process.execPath, [{json.dumps(str(GSD_TOOLS))}, ...a], {{stdio: 'inherit'}});\n"
+            "process.exit(r.status);\n",
+            encoding="utf-8",
+        )
+        rc, _ = self.run_main("ship-gate", str(phase), env={"RUNTIME_DIR": str(self.root / "rt")})
+        self.assertEqual(rc, 1)
+
+    def test_status_without_arg_prints_usage(self):
+        with self.assertRaises(SystemExit) as cm, contextlib.redirect_stderr(io.StringIO()):
+            self.run_main("status")
+        self.assertEqual(cm.exception.code, 2)
+
+    def test_project_code_dir_resolves(self):
+        self.write("config.json", json.dumps({"project_code": "CK"}))
+        phase = self.phase("phases/CK-04-four")
+        rc, _ = self.run_main("beads-recall", str(phase))
+        self.assertEqual(rc, 0)
+        self.assertEqual([p.name for p in phase.iterdir()], ["04-BEADS-RECALL.md"])
+
+    def test_project_workstream_dir_resolves(self):
+        phase = self.phase("P/workstreams/W/phases/03-x")
+        rc, _ = self.run_main("beads-recall", "3", "--ws", "W", env={"GSD_PROJECT": "P"})
+        self.assertEqual(rc, 0)
+        recall = phase / "03-BEADS-RECALL.md"
+        self.assertTrue(recall.is_file())
+        recall.unlink()
+        rc, _ = self.run_main("beads-recall", str(phase))
+        self.assertEqual(rc, 0)
+        self.assertTrue(recall.is_file())
+
+    def test_ws_blocker_writes_ws_state(self):
+        root_state = self.write("STATE.md", STATE)
+        ws_state = self.write("workstreams/w/STATE.md", STATE)
+        phase = self.phase("workstreams/w/phases/03-x")
+        rc, _ = self.run_main("reconcile-stale-closed", str(phase))
+        self.assertEqual(rc, 0)
+        self.assertIn("reconcile-stale-closed skipped", ws_state.read_text(encoding="utf-8"))
+        self.assertEqual(root_state.read_text(encoding="utf-8"), STATE)
+
+
+if __name__ == "__main__":
+    unittest.main()

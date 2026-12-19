@@ -11,6 +11,7 @@ T-01-01).
 import argparse
 import contextlib
 import fcntl
+import functools
 import hashlib
 import itertools
 import json
@@ -22,6 +23,7 @@ import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple, Optional
 
 BD_TIMEOUT = 15  # seconds; bounded timeout on every bd subprocess call
 GIT_TIMEOUT = 15  # seconds; bounded timeout on every git subprocess call (ship_override)
@@ -240,13 +242,9 @@ SOLUTION_RE = re.compile(r"^##\s*Solution\s*\n(.*)", re.MULTILINE | re.DOTALL)
 # future idea, not a migrated todo's severity.
 SEVERITY_TO_PRIORITY = {"blocker": 0, "major": 1, "minor": 2, "cosmetic": 3}
 BEADS_MD_FIELD_RE = re.compile(r"^(\w+):\s*(.*)$", re.MULTILINE)
-# B13/D-08: on-demand `status` with no phase_dir argument resolves the
-# current/last-active phase from STATE.md's frontmatter -- single-token
-# style matching BEADS_EPIC_RE.
-CURRENT_PHASE_RE = re.compile(r"^current_phase:\s*(\S+)\s*$", re.MULTILINE)
 # B14: beads.epic_per=milestone's title source, STATE.md's milestone:/
 # milestone_name: frontmatter keys -- single-token style matching
-# BEADS_EPIC_RE/CURRENT_PHASE_RE.
+# BEADS_EPIC_RE.
 MILESTONE_RE = re.compile(r"^milestone:[ \t]*(\S+)[ \t]*$", re.MULTILINE)
 MILESTONE_NAME_RE = re.compile(r"^milestone_name:[ \t]*(.+?)[ \t]*$", re.MULTILINE)
 # The single-token, quote-keeping pattern older versions titled milestone epics
@@ -385,9 +383,9 @@ def append_state_blocker(state_path, message):
     happening a day later must still get its own dated bullet -- deduping
     on message alone would silence a genuinely recurring failure forever
     after its first day."""
-    state_path = Path(state_path)
-    if not state_path.exists():
+    if state_path is None or not Path(state_path).exists():
         return
+    state_path = Path(state_path)
     if state_path.is_symlink():
         # A planted STATE.md -> elsewhere would take this append.
         print(f"STATE.md note skipped: {state_path} is a symlink", file=sys.stderr)
@@ -441,25 +439,154 @@ def find_project_root(start):
 def phase_project_root(phase_dir):
     """Project root of a phase directory taken from argv. The lookup starts at
     the phase dir's parent, so a planted <phase>/.planning/ is never taken for
-    the project root (it would redirect bd, the config read and the STATE.md
-    blocker). Every phase-argument root lookup goes through here."""
+    the project root (it would redirect bd). Pins bd for every verb (main);
+    a phase's own scope comes from `resolve_phase`."""
     return find_project_root(Path(phase_dir).resolve().parent)
 
 
-def _skip_bd_unavailable(start, label):
-    """B6/D-08: the shared bd-unavailable fail-open tail -- print NOTICE and
-    record one STATE.md blocker naming `label` when a project root is found
-    above `start` (none found: notice only)."""
-    print(NOTICE_NO_WORKSPACE if _BD_NO_WORKSPACE else NOTICE)
+GSD_TOOLS_TIMEOUT = 30  # seconds; bounded timeout on every gsd-tools call
+
+
+class GsdToolsError(ValueError):
+    """gsd-tools is missing, failed, or printed no JSON: the answer is unknown."""
+
+
+def _gsd_tools_argv(root):
+    """gsd-tools in the order gsd-core workflows search: ${RUNTIME_DIR:-project
+    root}, ${CLAUDE_CONFIG_DIR:-~/.claude}, ${CODEX_HOME:-~/.codex}, then PATH."""
+    for base in (
+        os.environ.get("RUNTIME_DIR") or root,
+        os.environ.get("CLAUDE_CONFIG_DIR") or Path.home() / ".claude",
+        os.environ.get("CODEX_HOME") or Path.home() / ".codex",
+    ):
+        tools = Path(base) / "gsd-core" / "bin" / "gsd-tools.cjs"
+        if tools.is_file():
+            return ["node", str(tools)]
+    found = shutil.which("gsd-tools")
+    if found is None:
+        raise GsdToolsError("gsd-tools not found")
+    return [found]
+
+
+# Bound at import: tests fake bd by patching subprocess.run; gsd-tools stays real.
+_run_gsd_tools = subprocess.run
+
+
+@functools.cache
+def _gsd(root, project, ws, *args):
+    """Parsed JSON stdout of `gsd-tools <args>` run in `root`, scoped by
+    `project` (GSD_PROJECT) and `ws` (--ws) only. Memoized until the next verb
+    entry (`_verb_phase`). A non-zero exit, a timeout or non-JSON stdout raises
+    GsdToolsError; stderr is never read."""
+    env = {k: v for k, v in os.environ.items() if k not in ("GSD_PROJECT", "GSD_WORKSTREAM")}
+    if project:
+        env["GSD_PROJECT"] = project
+    argv = [*_gsd_tools_argv(root), *args, *(["--ws", ws] if ws else [])]
     try:
-        project_root = phase_project_root(start)
-    except ValueError:
-        return
-    reason = _unavailable_reason()
-    append_state_blocker(
-        confined(project_root, ".planning", "STATE.md"),
-        f"{reason} -- {label} skipped (B6/D-08)",
-    )
+        result = _run_gsd_tools(
+            argv, capture_output=True, text=True, timeout=GSD_TOOLS_TIMEOUT, cwd=root, env=env
+        )
+        if result.returncode == 0:
+            return json.loads(result.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        raise GsdToolsError(f"gsd-tools {args[0]} failed: {exc}") from exc
+    raise GsdToolsError(f"gsd-tools {args[0]} exited {result.returncode}")
+
+
+class Phase(NamedTuple):
+    """A phase as gsd-core resolves it: directory, padded number (the artifact
+    prefix), scope (project root, GSD_PROJECT, workstream), and that scope's
+    ROADMAP.md and STATE.md (None when absent)."""
+
+    dir: Path
+    padded: str
+    root: Path
+    project: Optional[str]
+    ws: Optional[str]
+    roadmap_path: Optional[Path]
+    state_path: Optional[Path]
+
+    def config(self, key, default):
+        """`beads.<key>` in this phase's scope, read leaf by leaf: a scoped
+        config.json inherits the root's other leaves. A wrong-typed value
+        returns `default` (so `"false"` cannot disable tracking); a None
+        default returns the value as stored, None when absent."""
+        # config-get takes a string --default verbatim and parses any other as JSON.
+        raw = default if isinstance(default, str) else json.dumps(default)
+        value = _gsd(self.root, self.project, self.ws, "config-get", f"beads.{key}", "--default", raw)
+        return value if default is None or isinstance(value, type(default)) else default
+
+
+def _phase_scope(phase_dir):
+    """(root, project, ws) of a directory in one of gsd-core's phase layouts
+    under <root>/.planning: phases/X, workstreams/W/phases/X, P/phases/X,
+    P/workstreams/W/phases/X. Anything else raises ValueError."""
+    planning = next((p for p in phase_dir.parents if p.name == ".planning"), None)
+    rel = phase_dir.relative_to(planning).parts[:-1] if planning else ()
+    project, rest = (rel[0], rel[1:]) if len(rel) in (2, 4) else (None, rel)
+    if rest == ("phases",):
+        return planning.parent, project, None
+    if len(rest) == 3 and rest[0] == "workstreams" and rest[2] == "phases":
+        return planning.parent, project, rest[1]
+    raise ValueError("not a gsd-core phase directory")
+
+
+def resolve_phase(arg, ws=None):
+    """The Phase gsd-core resolves `arg` to. A path (it holds a separator)
+    takes its scope from its layout and must round-trip to itself; a phase
+    number takes --ws `ws`, else GSD_WORKSTREAM or gsd-core's active
+    workstream, and GSD_PROJECT. Raises ValueError (GsdToolsError included)
+    when gsd-core resolves no single phase or cannot answer."""
+    if os.sep in str(arg):
+        wanted = Path(arg).resolve()
+        data = _gsd(*_phase_scope(wanted), "init", "execute-phase", wanted.name)
+    else:
+        wanted = None
+        scope = (os.environ.get("GSD_PROJECT"), ws or os.environ.get("GSD_WORKSTREAM"))
+        data = _gsd(Path.cwd(), *scope, "init", "execute-phase", str(arg))
+    found = data.get("phase_dir") if isinstance(data, dict) else None
+    if not found:
+        raise ValueError("gsd-core found no single phase")
+    found = Path(found).resolve()
+    if wanted is not None and found != wanted:
+        raise ValueError("phase directory does not round-trip through gsd-core")
+    paths = [Path(data[k]) if data.get(k) else None for k in ("roadmap_path", "state_path")]
+    return Phase(found, data.get("padded_phase") or "", *_phase_scope(found), *paths)
+
+
+def _verb_phase(arg, label, ws=None):
+    """Entry of every phase verb: starts a fresh gsd-tools memo and returns
+    the Phase for `arg` (passed through when it already is one). Returns None
+    after one stdout skip line when gsd-core resolves no single phase or cannot
+    answer, or beads.enabled is false. The arg is never echoed."""
+    if isinstance(arg, Phase):
+        return arg
+    _gsd.cache_clear()
+    try:
+        phase = resolve_phase(arg, ws)
+        if read_beads_enabled(phase):
+            return phase
+        reason = "beads.enabled is false"
+    except (ValueError, OSError, RuntimeError) as exc:
+        # RuntimeError: Path.resolve() on a symlink loop before Python 3.13.
+        reason = str(exc)
+    print(f"{label}: {_sanitize_notice_value(reason, 200)} -- skipped")
+    return None
+
+
+def _phase_state(phase_dir):
+    """STATE.md of phase_dir's gsd-core scope, None when absent or unresolved."""
+    try:
+        return resolve_phase(phase_dir).state_path
+    except (ValueError, OSError, RuntimeError):
+        return None
+
+
+def _skip_bd_unavailable(state_path, label):
+    """B6/D-08: the shared bd-unavailable fail-open tail -- print NOTICE and
+    record one blocker naming `label` in `state_path` (None: notice only)."""
+    print(NOTICE_NO_WORKSPACE if _BD_NO_WORKSPACE else NOTICE)
+    append_state_blocker(state_path, f"{_unavailable_reason()} -- {label} skipped (B6/D-08)")
 
 
 def confined(root, *parts):
@@ -470,9 +597,8 @@ def confined(root, *parts):
     guard, since argv is this script's trusted principal (a human or an
     already-trusted harness invokes the CLI directly, unlike PLAN.md text,
     which a different, weaker principal authors -- see the module docstring
-    and T-01-02's own threat model). The one exception is the phase argument of
-    `reconcile-report`/`close-phase-epic` (gsd-core workflow prose supplies it),
-    resolved and confined to a direct child of `.planning/phases`."""
+    and T-01-02's own threat model). A phase argument is resolved by gsd-core
+    instead (`resolve_phase`): a path must round-trip to its own phase dir."""
     candidate = root.joinpath(*parts).resolve()
     try:
         candidate.relative_to(root)
@@ -1108,7 +1234,11 @@ def migrate_todos(pending_dir_arg):
     (R20); a failure on one file is recorded and the loop continues.
     """
     if not bd_available():
-        _skip_bd_unavailable(Path(pending_dir_arg).resolve(), "migrate-todos")
+        try:  # root-scoped: todos/pending lives in the root .planning/
+            state = confined(phase_project_root(pending_dir_arg), ".planning", "STATE.md")
+        except ValueError:
+            state = None
+        _skip_bd_unavailable(state, "migrate-todos")
         return 0
 
     pending_dir = Path(pending_dir_arg)
@@ -1212,17 +1342,15 @@ def discover_plan_files(phase_dir):
     return discovered
 
 
-def collect_all_task_files(project_root):
+def collect_all_task_files(phases_root):
     """Return {beads_id: [file paths]} for every task carrying a <beads-id>,
-    across every `NN-NN-PLAN.md` in every phase directory under
-    `.planning/phases/` (beads-recall technique 1's reverse-lookup index,
-    built once per beads-recall run).
+    across every `NN-NN-PLAN.md` in every phase directory under phases_root,
+    the phases/ directory of one gsd-core scope (beads-recall technique 1's
+    reverse-lookup index, built once per beads-recall run).
 
-    T-02-02: every scanned path is confined to the resolved
-    `.planning/phases/` root via `find_project_root`/`confined`, never
-    trusted as a raw path component from artifact text.
+    T-02-02: every scanned path comes from listing phases_root, never from
+    a raw path component in artifact text.
     """
-    phases_root = confined(project_root, ".planning", "phases")
     index = {}
     if not phases_root.is_dir():
         return index
@@ -1295,7 +1423,7 @@ def apply_dependency_edges(edges):
 
 def get_phase_header(roadmap_path, phase_num):
     """Read the phase header verbatim from ROADMAP.md (D-05, no translation)."""
-    text = Path(roadmap_path).read_text(encoding="utf-8")
+    text = Path(roadmap_path).read_text(encoding="utf-8") if roadmap_path else ""
     pattern = re.compile(rf"^###\s+(Phase\s+0*{phase_regex_token(phase_num)}\s*:.*)$", re.MULTILINE)
     m = pattern.search(text)
     if not m:
@@ -1303,48 +1431,25 @@ def get_phase_header(roadmap_path, phase_num):
     return m.group(1).strip()
 
 
-def read_beads_config(project_root, key, default):
-    """Return `beads.<key>` read fresh from `.planning/config.json`, falling
-    back to `default` when the file is absent, unreadable, malformed, carries
-    no `beads` object, carries no such key, or carries a value of the wrong
-    type -- a wrong-typed value returns the default rather than a truthiness
-    guess, so `{"enabled": "false"}` cannot silently disable tracking.
-
-    Read fresh on every call, never cached: D-11 requires the value at each
-    epic-creation call site.
-    """
-    try:
-        cfg = json.loads(
-            confined(project_root, ".planning", "config.json").read_text(encoding="utf-8")
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return default
-    beads_cfg = cfg.get("beads") if isinstance(cfg, dict) else None
-    if not isinstance(beads_cfg, dict):
-        return default
-    value = beads_cfg.get(key, default)
-    return value if isinstance(value, type(default)) else default
-
-
 # The accessors below exist so each shipped default is written down exactly
 # once, next to the key it belongs to, and matches capability.json's `config`
 # block. Inlining them would scatter the defaults across call sites.
-def read_epic_per(project_root):
+def read_epic_per(phase):
     """B14/D-11: `beads.epic_per`, default `"phase"`."""
-    return read_beads_config(project_root, "epic_per", "phase")
+    return phase.config("epic_per", "phase")
 
 
-def read_beads_enabled(project_root):
+def read_beads_enabled(phase):
     """gh-2: `beads.enabled`, default `True` (capability.json since 0.2.0)."""
-    return read_beads_config(project_root, "enabled", True)
+    return phase.config("enabled", True)
 
 
-def read_sync_mode(project_root):
+def read_sync_mode(phase):
     """17-02 Task 3 (D-06): `beads.sync_mode`, default `"authoritative"`
     (matches capability.json's declared default). Governs ONLY the explicit
     native `create-issues` CLI path's strip permission -- `main()`'s
     create-issues dispatch compares this against the mirror value."""
-    return read_beads_config(project_root, "sync_mode", "authoritative")
+    return phase.config("sync_mode", "authoritative")
 
 
 # 17-03 Task 1 (D-01/D-02): the two beads.sync_mode values capability.json
@@ -1371,9 +1476,8 @@ def _sanitize_notice_value(value, max_len=80):
 
 # TRUTH-04/D-07: a phase number (`"1.5"`, `"01.5"`, `"10.1"`, `"07"`) is
 # handled as a string everywhere on this path -- never `int()`/`float()`/
-# `Decimal()`. Its only consumers are regex construction (phase_regex_token)
-# and an on-disk directory-prefix comparison (phase_dir_prefix); a numeric
-# type would buy nothing there and would reintroduce both a parse that can
+# `Decimal()`. Its only consumer is regex construction (phase_regex_token);
+# a numeric type would buy nothing there and would reintroduce both a parse that can
 # raise on `"1.5"` and a formatting risk (`Decimal("10.10") == Decimal("10.1")`
 # would silently collapse two distinct phase directories).
 def phase_regex_token(phase_num):
@@ -1387,47 +1491,6 @@ def phase_regex_token(phase_num):
     integer_part, sep, frac_part = phase_num.partition(".")
     integer_part = integer_part.lstrip("0") or "0"
     return re.escape(integer_part + sep + frac_part)
-
-
-def phase_dir_prefix(phase_num):
-    """Return phase_num zero-padded to the on-disk directory convention,
-    integer part padded to two digits, fractional part untouched: `"1.5"` ->
-    `01.5`; `"7"` -> `07`; `"10.1"` -> `10.1`; `"01.5"` -> `01.5`. Replaces
-    the bare `.zfill(2)` in `_resolve_default_phase_dir`, which is a no-op
-    on any already-3-character token like `"1.5"` and therefore fails to
-    match an `01.5-` directory (D-07)."""
-    integer_part, sep, frac_part = phase_num.partition(".")
-    return integer_part.zfill(2) + sep + frac_part
-
-
-def _confined_phase_dir(project_root, arg):
-    """Resolve an explicit phase argument to a direct, non-symlink child
-    directory of `<project_root>/.planning/phases`, else raise ValueError.
-
-    A bare token ("2", "01.5") is matched like STATE.md's current_phase:
-    zero-padded prefix match against the children. A bare name is a child of
-    phases_root, any other relative path is relative to project_root, an
-    absolute path is taken as is. One resolve-and-confine check covers every
-    spelling: a symlinked child is refused however it was spelled, including
-    a link to a sibling phase (it would still resolve to a direct child and
-    dispatch the wrong phase)."""
-    phases_root = confined(project_root, ".planning", "phases")
-    supplied = Path(arg)
-    phase_dir = None
-    if not supplied.is_absolute() and len(supplied.parts) == 1 and phases_root.is_dir():
-        phase_dir = _phase_token_dir(phases_root, supplied.name)
-    if phase_dir is None:
-        if not supplied.is_absolute():
-            supplied = (
-                phases_root / supplied if len(supplied.parts) == 1 else project_root / supplied
-            )
-        phase_dir = supplied
-    if phase_dir.is_symlink():
-        raise ValueError(f"phase directory {phase_dir} is a symlink")
-    phase_dir = phase_dir.resolve()
-    if phase_dir.parent != phases_root or not phase_dir.is_dir():
-        raise ValueError(f"phase directory must be a direct child of {phases_root}")
-    return phase_dir
 
 
 def milestone_epic_title(state_path):
@@ -1483,10 +1546,10 @@ def get_milestone_bullet(roadmap_path, milestone):
     return ""
 
 
-def resolve_milestone_epic(project_root):
+def resolve_milestone_epic(phase):
     """B14: return one epic id shared across every phase in the current
     milestone. Scans every plan's `beads_epic` frontmatter value across
-    every phase directory under `.planning/phases/` (collect_all_task_files'
+    every phase directory beside `phase` (collect_all_task_files'
     cross-phase scan technique) as untrusted candidate data, then confirms
     each candidate via a live `bd show --json` title match against
     `milestone_epic_title()` -- the D-10 forward-only guard: an existing
@@ -1496,8 +1559,8 @@ def resolve_milestone_epic(project_root):
     discoverable by the same scan. Creates a fresh epic only when no
     candidate's live title matches.
     """
-    state_path = confined(project_root, ".planning", "STATE.md")
-    if not state_path.exists():
+    state_path = phase.state_path
+    if state_path is None or not state_path.exists():
         # B6/D-08: no STATE.md means no milestone frontmatter to resolve --
         # degrade fail-open through create_issues's RuntimeError catch
         # rather than an uncaught FileNotFoundError (CR-01).
@@ -1506,7 +1569,7 @@ def resolve_milestone_epic(project_root):
 
     # 16-01 Task 2 (D-06): same STATE.md frontmatter milestone_epic_title
     # already parses -- read the bare milestone token (e.g. "v1.2") to look
-    # up ROADMAP.md's own bullet for it, resolved through confined() per
+    # up ROADMAP.md's own bullet for it, at the path gsd-core reports per
     # T-01-02, never a path built from artifact text.
     state_text = state_path.read_text(encoding="utf-8")
     state_fm_match = FRONTMATTER_RE.match(state_text)
@@ -1514,26 +1577,24 @@ def resolve_milestone_epic(project_root):
     milestone_token_m = MILESTONE_RE.search(state_frontmatter)
     milestone_token = milestone_token_m.group(1) if milestone_token_m else ""
     milestone_bullet = (
-        get_milestone_bullet(confined(project_root, ".planning", "ROADMAP.md"), milestone_token)
-        if milestone_token
+        get_milestone_bullet(phase.roadmap_path, milestone_token)
+        if milestone_token and phase.roadmap_path
         else ""
     )
 
     legacy_name_m = _LEGACY_MILESTONE_NAME_RE.search(state_frontmatter)
     legacy_title = f"Milestone {milestone_token}: {legacy_name_m.group(1) if legacy_name_m else ''}"
 
-    phases_root = confined(project_root, ".planning", "phases")
     candidate_ids = []
-    if phases_root.is_dir():
-        for phase_dir in sorted(p for p in phases_root.iterdir() if p.is_dir()):
-            for plan_path in discover_plan_files(phase_dir).values():
-                try:
-                    _, plan_frontmatter, _ = parse_plan(plan_path)
-                except (OSError, UnicodeDecodeError):
-                    continue
-                epic_id = parse_beads_epic(plan_frontmatter)
-                if epic_id is not None and epic_id not in candidate_ids:
-                    candidate_ids.append(epic_id)
+    for phase_dir in sorted(p for p in phase.dir.parent.iterdir() if p.is_dir()):
+        for plan_path in discover_plan_files(phase_dir).values():
+            try:
+                _, plan_frontmatter, _ = parse_plan(plan_path)
+            except (OSError, UnicodeDecodeError):
+                continue
+            epic_id = parse_beads_epic(plan_frontmatter)
+            if epic_id is not None and epic_id not in candidate_ids:
+                candidate_ids.append(epic_id)
 
     closed_matches = []
     for candidate_id in candidate_ids:
@@ -1740,7 +1801,7 @@ def _bd_show_identifies(result, expected_id):
     return _bd_show_row(result, expected_id) is not None
 
 
-def resolve_epic(frontmatter, roadmap_path, phase_num, phase_dir, project_root, objective=""):
+def resolve_epic(frontmatter, phase, objective=""):
     """Return (epic_id, needs_write, stale_epic_id) from exact bd authority."""
     stale_epic_id = None
     epic_id = parse_beads_epic(frontmatter)
@@ -1756,13 +1817,13 @@ def resolve_epic(frontmatter, roadmap_path, phase_num, phase_dir, project_root, 
             return epic_id, False, None
         stale_epic_id = epic_id
 
-    if read_epic_per(project_root) == "milestone":
-        epic_id = resolve_milestone_epic(project_root)
+    if read_epic_per(phase) == "milestone":
+        epic_id = resolve_milestone_epic(phase)
         if not SAFE_BD_ID_RE.fullmatch(epic_id):
             raise EpicAuthorityError(f"unsafe milestone epic id: {epic_id!r}")
         return epic_id, True, stale_epic_id
 
-    shared_epic_id = resolve_phase_epic(phase_dir)
+    shared_epic_id = resolve_phase_epic(phase.dir)
     if shared_epic_id is not None:
         if not SAFE_BD_ID_RE.fullmatch(shared_epic_id):
             raise EpicAuthorityError(f"unsafe shared epic id: {shared_epic_id!r}")
@@ -1776,13 +1837,13 @@ def resolve_epic(frontmatter, roadmap_path, phase_num, phase_dir, project_root, 
         if identified:
             return shared_epic_id, True, stale_epic_id
 
-    title = get_phase_header(roadmap_path, phase_num)
+    title = get_phase_header(phase.roadmap_path, phase.padded)
     description = _epic_description(objective)
     argv = ["bd", "create", title]
     if description:
         argv += ["-d", description]
     argv += ["-l", SYNC_LABEL, "--type", "epic", "--silent"]
-    epic_id = ensure_issue(f"gsd-key:{phase_num}-epic".lower(), argv, "epic")
+    epic_id = ensure_issue(f"gsd-key:{phase.padded}-epic".lower(), argv, "epic")
     return epic_id, True, stale_epic_id
 
 
@@ -1893,26 +1954,25 @@ def collect_epic_task_ids(phase_dir, epic_id):
 
 
 def _milestone_scoped(phase_dir):
-    """True when phase_dir's project runs beads.epic_per=milestone, i.e. its
+    """True when phase_dir's scope runs beads.epic_per=milestone, i.e. its
     epic is shared with every other phase of the milestone (gsd-beads-cjbc.9)."""
     try:
-        return read_epic_per(phase_project_root(phase_dir)) == "milestone"
-    except ValueError:
+        return read_epic_per(resolve_phase(phase_dir)) == "milestone"
+    except (ValueError, OSError, RuntimeError):
         return False
 
 
 def collect_scope_task_ids(phase_dir, epic_id):
     """Every <beads-id> that legitimately lives under epic_id. Per-phase
     epics: this phase's plans (collect_epic_task_ids). Milestone epic: the
-    union over every `.planning/phases/*` dir, because the epic's children
+    union over every phase dir beside phase_dir, because the epic's children
     span phases and a sibling phase's issue is not an orphan. A plan that
     does not parse raises PlanParseError -- its ids are unknown, so the
     caller must not treat any child as orphaned."""
     if not _milestone_scoped(phase_dir):
         return collect_epic_task_ids(phase_dir, epic_id)
-    phases_root = confined(phase_project_root(phase_dir), ".planning", "phases")
     ids = set()
-    for other in sorted(p for p in phases_root.iterdir() if p.is_dir()):
+    for other in sorted(p for p in Path(phase_dir).resolve().parent.iterdir() if p.is_dir()):
         ids |= collect_epic_task_ids(other, epic_id)
     return ids
 
@@ -2323,8 +2383,11 @@ def filter_open_ids(ids):
     return [i for i in ids if i in open_ids]
 
 
-def close_wave(phase_dir_arg, plan_ids):
-    phase_dir = Path(phase_dir_arg).resolve()
+def close_wave(phase_dir_arg, plan_ids, ws=None):
+    phase = _verb_phase(phase_dir_arg, "close-wave", ws)
+    if phase is None:
+        return 0
+    phase_dir = phase.dir
 
     all_ids = []
     skipped_total = 0
@@ -2340,7 +2403,7 @@ def close_wave(phase_dir_arg, plan_ids):
         return 1
 
     if not bd_available():
-        _skip_bd_unavailable(phase_dir, "beads-status close-wave")
+        _skip_bd_unavailable(phase.state_path, "beads-status close-wave")
         return 0
 
     # De-duplicate while preserving order, in case the same task id is
@@ -2349,7 +2412,7 @@ def close_wave(phase_dir_arg, plan_ids):
     try:
         to_close = filter_open_ids(unique_ids)
     except BdTransientError:
-        _skip_bd_unavailable(phase_dir, "beads-status close-wave")
+        _skip_bd_unavailable(phase.state_path, "beads-status close-wave")
         return 0
 
     if to_close:
@@ -2367,14 +2430,17 @@ def close_wave(phase_dir_arg, plan_ids):
     return 0
 
 
-def reconcile_stale_closed(phase_dir_arg):
+def reconcile_stale_closed(phase_dir_arg, ws=None):
     """Phase-wide, idempotent backstop for D-08: close every task-complete
     (SUMMARY.md exists) issue that is still open in bd, across every plan in
     phase_dir -- not just the plan ids one wave's close-wave dispatch was
     given. A repeat call over an already-reconciled phase issues zero `bd
     close` calls, because filter_open_ids re-queries bd's live status before
     closing (B5)."""
-    phase_dir = Path(phase_dir_arg).resolve()
+    phase = _verb_phase(phase_dir_arg, "reconcile-stale-closed", ws)
+    if phase is None:
+        return 0
+    phase_dir = phase.dir
     plan_ids = discover_plan_files(phase_dir)
     completed_ids = set()
     skipped_total = 0
@@ -2388,14 +2454,14 @@ def reconcile_stale_closed(phase_dir_arg):
         return 1
 
     if not bd_available():
-        _skip_bd_unavailable(phase_dir, "beads-status reconcile-stale-closed")
+        _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
 
     completed_ids = sorted(completed_ids)
     try:
         to_close = filter_open_ids(completed_ids)
     except BdTransientError:
-        _skip_bd_unavailable(phase_dir, "beads-status reconcile-stale-closed")
+        _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
 
     if to_close:
@@ -2416,7 +2482,7 @@ def reconcile_stale_closed(phase_dir_arg):
     try:
         marked_to_close = filter_open_ids(sorted(marked_ids))
     except BdTransientError:
-        _skip_bd_unavailable(phase_dir, "beads-status reconcile-stale-closed")
+        _skip_bd_unavailable(phase.state_path, "beads-status reconcile-stale-closed")
         return 0
 
     if marked_to_close:
@@ -2449,12 +2515,9 @@ def _plan_authority_error(plan_path):
     return None
 
 
-def _milestone_authority_error(project_root):
+def _milestone_authority_error(phase):
     """Return the first invalid plan authority scanned by milestone epic lookup."""
-    phases_root = confined(project_root, ".planning", "phases")
-    if not phases_root.is_dir():
-        return None
-    for phase_dir in sorted(path for path in phases_root.iterdir() if path.is_dir()):
+    for phase_dir in sorted(path for path in phase.dir.parent.iterdir() if path.is_dir()):
         for plan_path in discover_plan_files(phase_dir).values():
             authority_error = _plan_authority_error(plan_path)
             if authority_error:
@@ -2477,13 +2540,13 @@ def _fail_task_preflight(task, reason):
     return 1
 
 
-def _fail_preflight(project_root, message):
-    """Print `message` to stderr, note it in `.planning/STATE.md` (gh-17: a
+def _fail_preflight(state_path, message):
+    """Print `message` to stderr, note it in `state_path` (gh-17: a
     preflight failure here otherwise degrades this onError:skip dispatch
     point invisibly), and return the exit code both create_issues preflight
     failure branches share."""
     print(message, file=sys.stderr)
-    append_state_blocker(confined(project_root, ".planning", "STATE.md"), message)
+    append_state_blocker(state_path, message)
     return 1
 
 
@@ -2516,31 +2579,30 @@ def _atomic_write_text(path, content):
         raise
 
 
-def create_issues(plan_arg, allow_strip=True):
+def create_issues(plan_arg, allow_strip=None):
     """`allow_strip=False` keeps every `<task>` body in PLAN.md (gh-2).
     `strip_task_bodies` is a deliberate,
     destructive migration: it moves the ONLY copy of a task's content into a bd
     database the project may be gitignoring.
 
-    `main()`'s `create-issues` dispatch computes this flag from
-    `read_sync_mode(project_root)`: only `mirror` withholds the strip.
+    `allow_strip=None` (the CLI) takes it from `read_sync_mode(phase)`: only
+    `mirror` withholds the strip.
 
     Native task resolution now governs authoritative content reads, so the
     explicit CLI may strip without a local execute-plan patch gate.
     """
     plan_path = Path(plan_arg).resolve()
-    try:
-        project_root = phase_project_root(plan_path.parent)
-    except ValueError as exc:
-        print(f"create-issues: {exc}", file=sys.stderr)
-        return 1
-    roadmap_path = confined(project_root, ".planning", "ROADMAP.md")
+    phase = _verb_phase(plan_path.parent, "create-issues")
+    if phase is None:
+        return 0
+    if allow_strip is None:
+        allow_strip = read_sync_mode(phase) != "mirror"
 
     try:
         text, frontmatter, tasks = parse_plan(plan_path)
     except (OSError, UnicodeDecodeError, PlanParseError) as exc:
         return _fail_preflight(
-            project_root, f"native tracker identity preflight failed: {exc}"
+            phase.state_path, f"native tracker identity preflight failed: {exc}"
         )
     objective_m = OBJECTIVE_RE.search(text)
     objective = objective_m.group(1).strip() if objective_m else ""
@@ -2586,13 +2648,13 @@ def create_issues(plan_arg, allow_strip=True):
         authority_error = _plan_authority_error(sibling_path)
         if authority_error:
             return _fail_preflight(
-                project_root,
+                phase.state_path,
                 f"cross-plan task authority preflight failed in "
                 f"{sibling_path.name}: {authority_error}",
             )
 
-    if stored_epic_id is None and read_epic_per(project_root) == "milestone":
-        authority_error = _milestone_authority_error(project_root)
+    if stored_epic_id is None and read_epic_per(phase) == "milestone":
+        authority_error = _milestone_authority_error(phase)
         if authority_error:
             print(
                 f"milestone epic authority preflight failed in {authority_error}",
@@ -2601,12 +2663,11 @@ def create_issues(plan_arg, allow_strip=True):
             return 1
 
     if not bd_available():
-        _skip_bd_unavailable(plan_path.parent, "beads-sync")
+        _skip_bd_unavailable(phase.state_path, "beads-sync")
         return 0
 
     plan_filename_stem = plan_path.stem  # e.g. "01-01-PLAN" -> ordinal "01-01"
     ordinal_prefix = "-".join(plan_filename_stem.split("-")[:2])
-    phase_num = ordinal_prefix.split("-")[0]
 
     # B6/D-08 covers not just bd-absent-at-probe-time but bd-failing mid-run
     # (locked, transient, permission) -- the up-front bd_available() probe
@@ -2631,9 +2692,7 @@ def create_issues(plan_arg, allow_strip=True):
         for i, issue_id in stored.items():
             verified_tasks[i] = (issue_id, False, issue_id not in known_rows)
 
-        epic_id, epic_created, stale_epic_id = resolve_epic(
-            frontmatter, roadmap_path, phase_num, plan_path.parent, project_root, objective
-        )
+        epic_id, epic_created, stale_epic_id = resolve_epic(frontmatter, phase, objective)
         if stale_epic_id is not None:
             print(
                 f"divergence: stored beads_epic {stale_epic_id!r} not found in bd -- "
@@ -2718,11 +2777,11 @@ def create_issues(plan_arg, allow_strip=True):
         print(f"epic identity authority failed: {exc}", file=sys.stderr)
         return 1
     except IdentityPersistError as exc:
-        return _fail_preflight(project_root, str(exc))
+        return _fail_preflight(phase.state_path, str(exc))
     except (RuntimeError, OSError) as exc:
         print(NOTICE)
         append_state_blocker(
-            confined(project_root, ".planning", "STATE.md"),
+            phase.state_path,
             f"bd failing mid-sync -- beads-sync skipped (B6/D-08): {exc}",
         )
         return 0
@@ -2750,10 +2809,8 @@ def create_issues(plan_arg, allow_strip=True):
         if newly_created_ids and not allow_strip:
             print("beads-sync: strip not allowed -- leaving task content in PLAN.md")
         elif newly_created_ids:
-            # Sentinel default: its type is `object`, so a stored value of any type comes back.
-            absent = object()
-            stored = read_beads_config(project_root, "sync_mode", absent)
-            if stored is not absent and not (isinstance(stored, str) and stored in SYNC_MODE_VALUES):
+            stored = phase.config("sync_mode", None)  # None: absent
+            if stored is not None and not (isinstance(stored, str) and stored in SYNC_MODE_VALUES):
                 print(
                     f"beads.sync_mode: stored value {_sanitize_notice_value(stored)!r} is not one of "
                     f"the declared values ({', '.join(sorted(SYNC_MODE_VALUES))}) -- the shipped "
@@ -2786,7 +2843,7 @@ def create_issues(plan_arg, allow_strip=True):
             _atomic_write_text(plan_path, new_text)
         except OSError as exc:
             return _fail_preflight(
-                project_root, _unrecorded_message(created_ids(), plan_path, exc)
+                phase.state_path, _unrecorded_message(created_ids(), plan_path, exc)
             )
 
     orphan_result = run_bd(_beads_md_argv(epic_id))
@@ -2959,7 +3016,7 @@ def extract_phase_mentions(roadmap_path, phase_num, context_path, project_root=N
     prose. A bare file that does not exist yet is not a mention; write it with
     a slash ("./CONTRIBUTING.md").
     """
-    text = Path(roadmap_path).read_text(encoding="utf-8")
+    text = Path(roadmap_path).read_text(encoding="utf-8") if roadmap_path else ""
     pattern = re.compile(
         rf"^###\s+Phase\s+0*{phase_regex_token(phase_num)}\s*:.*?(?=^###\s+Phase\s|\Z)",
         re.MULTILINE | re.DOTALL,
@@ -3038,7 +3095,7 @@ def desc_contains_match(issue, folded_phase_mentions):
     return None
 
 
-def _write_beads_recall_failure(phase_dir, reason):
+def _write_beads_recall_failure(phase, reason):
     """GH#11: overwrite BEADS-RECALL.md with an explicit `recall_status:
     failed` marker instead of leaving a previous run's file in place,
     indistinguishable from a fresh one -- called from every beads_recall
@@ -3050,7 +3107,7 @@ def _write_beads_recall_failure(phase_dir, reason):
     ok` -- trusted as current, the exact bug this function exists to
     close. Same unguarded write the success path in beads_recall already
     uses."""
-    padded_phase = phase_dir.name.split("-", 1)[0]
+    phase_dir, padded_phase = phase.dir, phase.padded
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     frontmatter = (
         "---\n"
@@ -3071,22 +3128,22 @@ def _write_beads_recall_failure(phase_dir, reason):
     _atomic_write_text(phase_dir / f"{padded_phase}-BEADS-RECALL.md", out_text)
 
 
-def beads_recall(phase_dir_arg):
+def beads_recall(phase_dir_arg, ws=None):
     """B7/plan:pre: scan every open, non-epic bd issue and write
     `{phase_dir}/{padded_phase}-BEADS-RECALL.md`, always, even when zero
     issues are open (D-04) -- same B6/D-08 fail-open shape as create_issues/
     close_wave, never a new fail-open variant."""
+    phase = _verb_phase(phase_dir_arg, "beads-recall", ws)
+    if phase is None:
+        return 0
+    phase_dir, padded_phase = phase.dir, phase.padded
     if not bd_available():
-        phase_dir = Path(phase_dir_arg).resolve()
-        _skip_bd_unavailable(phase_dir, "beads-recall")
+        _skip_bd_unavailable(phase.state_path, "beads-recall")
         reason = _unavailable_reason()
-        _write_beads_recall_failure(phase_dir, reason)
+        _write_beads_recall_failure(phase, reason)
         print(f"BEADS-RECALL.md recall failed: {reason}")
         return 0
 
-    phase_dir = Path(phase_dir_arg).resolve()
-    project_root = phase_project_root(phase_dir)
-    padded_phase = phase_dir.name.split("-", 1)[0]
 
     bd_error = None
     try:
@@ -3119,7 +3176,7 @@ def beads_recall(phase_dir_arg):
             bd_error = f"bd list exited {result.returncode}: {result.stderr.strip()}"
 
     if bd_error is not None:
-        _write_beads_recall_failure(phase_dir, bd_error)
+        _write_beads_recall_failure(phase, bd_error)
         print("BEADS-RECALL.md recall failed: bd list failed (details on stderr)")
         print(f"BEADS-RECALL.md recall failed: {bd_error}", file=sys.stderr)
         return 0
@@ -3129,20 +3186,19 @@ def beads_recall(phase_dir_arg):
     # an in-process description-substring match (GH#11) for an issue with no
     # matching <beads-id> anywhere. Neither technique matching is not an
     # error -- the issue simply stays Unscoped (D-02), never dropped.
-    roadmap_path = confined(project_root, ".planning", "ROADMAP.md")
     context_path = phase_dir / f"{padded_phase}-CONTEXT.md"
     try:
         phase_mentions = extract_phase_mentions(
-            roadmap_path, padded_phase, context_path, project_root=project_root
+            phase.roadmap_path, padded_phase, context_path, project_root=phase.root
         )
     except (OSError, ValueError):
         phase_mentions = []
     folded_phase_mentions = [token.casefold() for token in phase_mentions]
     try:
-        files_index = collect_all_task_files(project_root)
+        files_index = collect_all_task_files(phase_dir.parent)
     except (OSError, ValueError) as exc:  # PlanParseError is a ValueError
         reason = f"a plan could not be read for the file index: {exc}"
-        _write_beads_recall_failure(phase_dir, reason)
+        _write_beads_recall_failure(phase, reason)
         print("BEADS-RECALL.md recall failed: a plan could not be read (details on stderr)")
         print(f"BEADS-RECALL.md recall failed: {reason}", file=sys.stderr)
         return 0
@@ -3245,7 +3301,7 @@ def _resolve_task_ordinal_map(phase_dir, degraded=None):
 
 def _note_plan_parse_error(phase_dir, plan_path, exc):
     """Best-effort STATE.md note for a PlanParseError hit outside create_issues
-    (gh-17) -- swallows both a failed project_root resolution and a failed
+    (gh-17) -- swallows both a failed phase resolution and a failed
     STATE.md write (gh-17 F-04): this runs inside an already-degrading read
     path (regenerate_beads_md/render_wave_status_block/resolve_phase_epic)
     that must never itself raise. A failure here still prints to stderr --
@@ -3254,9 +3310,8 @@ def _note_plan_parse_error(phase_dir, plan_path, exc):
     anywhere the plan actually failed to parse."""
     message = f"plan parse failed in {plan_path.name}: {exc}"
     try:
-        project_root = phase_project_root(phase_dir)
-        append_state_blocker(confined(project_root, ".planning", "STATE.md"), message)
-    except (ValueError, OSError) as write_exc:
+        append_state_blocker(_phase_state(phase_dir), message)
+    except OSError as write_exc:
         print(f"{message} (STATE.md note failed: {write_exc})", file=sys.stderr)
 
 
@@ -3273,13 +3328,12 @@ def _degrade_on_parse_error(phase_dir, plan_path):
         _note_plan_parse_error(phase_dir, plan_path, exc)
 
 
-def _recalled_ids(phase_dir):
+def _recalled_ids(phase):
     """Ids in BEADS-RECALL.md's scope-matched table, or None when the file is
     absent, unreadable, or `recall_status` is not `ok`. The Unscoped table is
     every other open issue in the repo, not this phase's."""
-    padded = phase_dir.name.split("-", 1)[0]
     try:
-        text = (phase_dir / f"{padded}-BEADS-RECALL.md").read_text(encoding="utf-8")
+        text = (phase.dir / f"{phase.padded}-BEADS-RECALL.md").read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return None
     fm = FRONTMATTER_RE.match(text)
@@ -3318,7 +3372,7 @@ def _safe_row_id(row):
     return rid if isinstance(rid, str) and SAFE_BD_ID_RE.fullmatch(rid) else None
 
 
-def reconcile_report(phase_dir_arg):
+def reconcile_report(phase_dir_arg, ws=None):
     """gh-27/verify:post: read-only list of non-closed tickets (any status but
     `closed`, so `deferred` counts) to reconcile before the phase completes:
     (a) those BEADS-RECALL.md matched to the phase, (b) children of the phase
@@ -3335,12 +3389,13 @@ def reconcile_report(phase_dir_arg):
     120). Prints nothing when nothing is degraded and
     nothing is non-closed. A degraded plan adds no STATE.md blocker of its own
     (the parse error already noted one). The argument is a phase directory path
-    or a bare phase token; one that names no directory prints a fixed line."""
-    phase_dir = _resolve_phase_arg(phase_dir_arg, "reconcile-report")
-    if phase_dir is None:
+    or a phase number; one gsd-core does not resolve prints a fixed line."""
+    phase = _verb_phase(phase_dir_arg, "reconcile-report", ws)
+    if phase is None:
         return 0
+    phase_dir = phase.dir
     if not bd_available():
-        _skip_bd_unavailable(phase_dir, "reconcile")
+        _skip_bd_unavailable(phase.state_path, "reconcile")
         return 0
     epic_id = None
     children = []
@@ -3366,7 +3421,7 @@ def reconcile_report(phase_dir_arg):
             phase_dir, f"reconcile skipped epic children: {exc}", file=sys.stderr
         )
         notes.append(children_note)
-    recalled_ids = _recalled_ids(phase_dir)
+    recalled_ids = _recalled_ids(phase)
     recalled = []
     if recalled_ids is None:
         notes.append("recall unavailable: BEADS-RECALL.md missing or failed")
@@ -3464,14 +3519,16 @@ def _is_generated_beads_md(path):
     return bool(fm) and re.search(r"^generated_from:", fm.group(1), re.MULTILINE) is not None
 
 
-def regenerate_beads_md(phase_dir_arg):
+def regenerate_beads_md(phase_dir_arg, ws=None):
     """B11/execute:wave:pre (read-only) and execute:wave:post (unchanged):
     always fully overwrite `{phase_dir}/{padded_phase}-BEADS.md` from a
     fresh `bd list --parent <epic>` query -- never read the existing file's
     body to merge or preserve a prior hand edit."""
-    phase_dir = Path(phase_dir_arg).resolve()
-    padded_phase = phase_dir.name.split("-", 1)[0]
-    out_path = phase_dir / f"{padded_phase}-BEADS.md"
+    phase = _verb_phase(phase_dir_arg, "regenerate-beads-md", ws)
+    if phase is None:
+        return 0
+    phase_dir = phase.dir
+    out_path = phase_dir / f"{phase.padded}-BEADS.md"
 
     # Any other BEADS file the gate could read would outlive every fail-closed
     # write below. Ours (e.g. a renumbered phase's NN-BEADS.md) are removed;
@@ -3520,12 +3577,7 @@ def regenerate_beads_md(phase_dir_arg):
             "fails closed until they are reviewed (names on stderr and in STATE.md)"
         )
         print(message, file=sys.stderr)
-        try:
-            append_state_blocker(
-                confined(phase_project_root(phase_dir), ".planning", "STATE.md"), message
-            )
-        except ValueError:
-            pass
+        append_state_blocker(phase.state_path, message)
 
     try:
         epic_id = resolve_phase_epic(phase_dir)
@@ -3567,7 +3619,7 @@ def regenerate_beads_md(phase_dir_arg):
     if not bd_available():
         if epic_id is not None:
             write_unknown(["no", "bd", "workspace"] if _BD_NO_WORKSPACE else ["bd", "unavailable"])
-        _skip_bd_unavailable(phase_dir, "beads-status regenerate-beads-md")
+        _skip_bd_unavailable(phase.state_path, "beads-status regenerate-beads-md")
         return 0
 
     if epic_id is None:
@@ -3657,24 +3709,18 @@ GSD_VERIFICATION_STATUSES = frozenset(
 )
 
 
-def _gsd_verification_status(phase_dir):
+def _gsd_verification_status(phase):
     """gsd-core's own verdict on the phase's verification, from
     `gsd-tools query verification.status <dir> --pick status` (present from
     gsd-core 1.12.0): one of GSD_VERIFICATION_STATUSES, so `stale` (a SUMMARY
     newer than the report) is seen even when the frontmatter still says
-    `passed`. None when gsd-tools is not installed under CLAUDE_CONFIG_DIR
-    (default ~/.claude), fails, times out or prints anything but exactly one
-    of those tokens: the caller then trusts the frontmatter alone."""
-    tools = (
-        Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
-        / "gsd-core" / "bin" / "gsd-tools.cjs"
-    )
+    `passed`. None when gsd-tools is not found (`_gsd_tools_argv`), fails,
+    times out or prints anything but exactly one of those tokens: the caller
+    then trusts the frontmatter alone."""
     try:
-        if not tools.is_file():
-            return None
         result = subprocess.run(
-            ["node", str(tools), "query", "verification.status", str(phase_dir), "--pick", "status"],
-            capture_output=True, text=True, timeout=10, cwd=phase_project_root(phase_dir),
+            [*_gsd_tools_argv(phase.root), "query", "verification.status", str(phase.dir), "--pick", "status"],
+            capture_output=True, text=True, timeout=10, cwd=phase.root,
         )
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError):
         return None
@@ -3682,10 +3728,10 @@ def _gsd_verification_status(phase_dir):
     return token if token in GSD_VERIFICATION_STATUSES else None
 
 
-def close_phase_epic(phase_dir_arg):
+def close_phase_epic(phase_dir_arg, ws=None):
     """gh-26: close the phase epic at verify:post. Always returns 0; every
     refusal leaves the epic open. The argument is a phase directory path or
-    a bare phase token; one that names no directory prints a fixed line and
+    a phase number; one gsd-core does not resolve prints a fixed line and
     changes nothing.
 
     Closes only when epic_per is `phase`, VERIFICATION.md says `passed`
@@ -3707,30 +3753,31 @@ def close_phase_epic(phase_dir_arg):
     `_BD_CALL_ERRORS`). A timed-out `bd close` may still have closed the epic.
     bd unavailable is reported by the regenerate step (notice plus one
     blocker); the BEADS.md it leaves has `unknown` counts, so nothing closes."""
-    phase_dir = _resolve_phase_arg(phase_dir_arg, "close-phase-epic")
-    if phase_dir is None:
+    phase = _verb_phase(phase_dir_arg, "close-phase-epic", ws)
+    if phase is None:
         return 0
+    phase_dir = phase.dir
 
     def blocker(msg, stdout_msg=None):
         _phase_blocker(phase_dir, msg, f"close-phase-epic: {stdout_msg or msg}")
 
     try:
-        epic_per = read_epic_per(phase_project_root(phase_dir))
+        epic_per = read_epic_per(phase)
     except (ValueError, OSError):
         return 0
     if epic_per != "phase":
         return 0
-    padded_phase = phase_dir.name.split("-", 1)[0]
+    padded_phase = phase.padded
     status = _normalize_summary_status(
         _read_summary_status(phase_dir / f"{padded_phase}-VERIFICATION.md")
     )
     if status is None or status.lower() != "passed":
         return 0
-    verdict = _gsd_verification_status(phase_dir)
+    verdict = _gsd_verification_status(phase)
     if verdict not in (None, "passed"):
         print(f"close-phase-epic: gsd-core reports verification {verdict} -- epic left open")
         return 0
-    if regenerate_beads_md(str(phase_dir)) != 0:
+    if regenerate_beads_md(phase) != 0:
         print("close-phase-epic: BEADS.md regeneration failed -- epic left open")
         return 0
     try:
@@ -3815,7 +3862,7 @@ def close_phase_epic(phase_dir_arg):
         # BEADS.md was generated while the epic was open; refresh it so the
         # file on disk matches bd. A failure here changes nothing about the close.
         try:
-            refreshed = regenerate_beads_md(str(phase_dir))
+            refreshed = regenerate_beads_md(phase)
         except (ValueError, *_BD_CALL_ERRORS):
             refreshed = 1
         if refreshed != 0:
@@ -3823,74 +3870,14 @@ def close_phase_epic(phase_dir_arg):
     return 0
 
 
-def _resolve_default_phase_dir(project_root):
-    """B13/D-08: with no explicit phase_dir argument, resolve the current/
-    last-active phase from STATE.md's `current_phase` frontmatter -- zero-
-    padded to match a `.planning/phases/NN-*` directory's leading token.
-    Returns None on any miss (missing STATE.md, no frontmatter, no
-    `current_phase` key, no matching directory) -- fail-open, matching
-    every other resolution path in this script; the caller decides how to
-    report a None."""
-    state_path = confined(project_root, ".planning", "STATE.md")
-    if not state_path.exists():
-        return None
-    text = state_path.read_text(encoding="utf-8")
-    fm_match = FRONTMATTER_RE.match(text)
-    if not fm_match:
-        return None
-    m = CURRENT_PHASE_RE.search(fm_match.group(1))
-    if not m:
-        return None
-    padded = phase_dir_prefix(m.group(1).strip())
-    phases_root = confined(project_root, ".planning", "phases")
-    if not phases_root.is_dir():
-        return None
-    for candidate in sorted(phases_root.iterdir()):
-        if candidate.is_dir() and candidate.name.split("-", 1)[0] == padded:
-            return candidate
-    return None
-
-
-def _phase_token_dir(phases_root, token):
-    """First child directory of phases_root whose leading `NN` token equals the
-    zero-padded `token` ("2", "02", "01.5"), else None."""
-    padded = phase_dir_prefix(token)
-    for candidate in sorted(phases_root.iterdir()):
-        if candidate.is_dir() and candidate.name.split("-", 1)[0] == padded:
-            return candidate
-    return None
-
-
-def _resolve_phase_arg(arg, command):
-    """Phase directory for reconcile-report/close-phase-epic's argument,
-    resolved and confined by `_confined_phase_dir` against the project of the cwd: a bare token
-    ("1", "01"), a bare directory name ("03-x"), a path relative to the
-    project root, or an absolute path, each naming a direct non-symlink child
-    of `.planning/phases`. Anything else, including no project above the cwd,
-    prints one fixed stdout line naming `command` (the arg is never echoed)
-    and returns None."""
-    try:
-        return _confined_phase_dir(find_project_root(Path.cwd()), arg)
-    except (ValueError, OSError, RuntimeError):
-        # RuntimeError: Path.resolve() on a symlink loop before Python 3.13.
-        print(f"{command}: phase directory not found -- skipped")
-        return None
-
-
 def _phase_blocker(phase_dir, message, shown=None, file=None):
     """Print `shown or message` (stdout unless `file`) and record `message` as a
-    STATE.md blocker under phase_dir's project root. A STATE.md path that
-    cannot be confined or written is swallowed."""
+    blocker in the STATE.md of phase_dir's gsd-core scope (none: print only)."""
     print(shown or message, file=file or sys.stdout)
-    try:
-        append_state_blocker(
-            confined(phase_project_root(phase_dir), ".planning", "STATE.md"), message
-        )
-    except (ValueError, OSError):
-        pass
+    append_state_blocker(_phase_state(phase_dir), message)
 
 
-def render_status_mapping(phase_dir_arg):
+def render_status_mapping(phase_dir_arg, ws=None):
     """B13/D-07..D-09: on-demand, read-only plan-task <-> bd issue mapping
     view for a phase. Prints the same 6-column table regenerate_beads_md
     builds (reused verbatim, RESEARCH's Don't Hand-Roll), followed by two
@@ -3902,11 +3889,14 @@ def render_status_mapping(phase_dir_arg):
     existing function surfaces this). T-04-05: never calls bd close/
     update/comment -- this function only reports, it never reconciles.
     """
+    phase = _verb_phase(phase_dir_arg, "status", ws)
+    if phase is None:
+        return 0
     if not bd_available():
-        _skip_bd_unavailable(Path(phase_dir_arg).resolve(), "beads-status on-demand")
+        _skip_bd_unavailable(phase.state_path, "beads-status on-demand")
         return 0
 
-    phase_dir = Path(phase_dir_arg).resolve()
+    phase_dir = phase.dir
 
     try:
         epic_id = resolve_phase_epic(phase_dir)
@@ -4004,17 +3994,19 @@ def _parse_beads_md_table_rows(text):
     return rows
 
 
-def render_wave_status_block(phase_dir_arg, plan_ids):
+def render_wave_status_block(phase_dir_arg, plan_ids, ws=None):
     """B8: print a `<beads_status>` block naming exactly this wave's
     plan_ids' synced issues (id/title/status), sourced from a freshly
     regenerated BEADS.md -- the mechanism 02-RESEARCH.md verified actually
     reaches the composed executor prompt at execute:wave:pre (Pattern 2:
     skill-mediated, not contributions[]-mediated)."""
-    regenerate_beads_md(phase_dir_arg)
+    phase = _verb_phase(phase_dir_arg, "wave-status-block", ws)
+    if phase is None:
+        return 0
+    regenerate_beads_md(phase)
 
-    phase_dir = Path(phase_dir_arg).resolve()
-    padded_phase = phase_dir.name.split("-", 1)[0]
-    beads_md_path = phase_dir / f"{padded_phase}-BEADS.md"
+    phase_dir = phase.dir
+    beads_md_path = phase_dir / f"{phase.padded}-BEADS.md"
 
     discovered = discover_plan_files(phase_dir)
     wanted_ids = []
@@ -4048,16 +4040,15 @@ def render_wave_status_block(phase_dir_arg, plan_ids):
     return 0
 
 
-def _read_beads_md_frontmatter(phase_dir, label="ship-override", stream=None):
+def _read_beads_md_frontmatter(phase, label="ship-override", stream=None):
     """Return {key: raw value string} for every top-level frontmatter line in
     {padded_phase}-BEADS.md, or {} when the file is absent (or malformed --
     same degrade-cleanly posture as every other bd-adjacent read in this
     script). The only read of BEADS.md for ship_override and ship_gate (they
     pass their own `label` and `stream` for the reason a rejected file prints);
     never a live bd query."""
-    phase_dir = Path(phase_dir)
-    padded_phase = phase_dir.name.split("-", 1)[0]
-    beads_md_path = phase_dir / f"{padded_phase}-BEADS.md"
+    phase_dir = phase.dir
+    beads_md_path = phase_dir / f"{phase.padded}-BEADS.md"
     if not beads_md_path.exists():
         return {}
     # The gate may have read a different file than this one: recording these
@@ -4114,30 +4105,23 @@ def _head_already_pushed(project_root):
         return False
 
 
-def ship_gate(phase_dir_arg):
+def ship_gate(phase_dir_arg, ws=None):
     """gh#37: the blocking ship:pre gate (a command-exit-zero predicate, so
     gsd-core blocks on any non-zero exit). Exits 0 only when beads is disabled,
     the phase is listed in `beads.legacy_phases`, or BEADS.md says
     blocking_open and diverged are both 0. Everything else, including an
     unreadable config, blocks: an epic-less phase that is not listed may be a
     failed plan:post sync, so absence is never taken as "never had beads"."""
+    _gsd.cache_clear()
     try:
-        # The manifest passes the directory gsd-core resolved and confined to the
-        # project; it may be a workstream's, so it is not re-confined here.
-        if Path(phase_dir_arg).is_absolute():
-            phase_dir = Path(phase_dir_arg).resolve()
-        else:
-            phase_dir = _confined_phase_dir(find_project_root(Path.cwd()), phase_dir_arg)
-        project_root = phase_project_root(phase_dir)
+        phase = resolve_phase(phase_dir_arg, ws)
+        if not read_beads_enabled(phase) or phase.padded in phase.config("legacy_phases", []):
+            return 0
     except (ValueError, OSError, RuntimeError) as exc:
-        print(f"ship-gate: phase directory not resolved ({_sanitize_notice_value(exc)})", file=sys.stderr)
+        print(f"ship-gate: phase or config not resolved ({_sanitize_notice_value(exc)})", file=sys.stderr)
         return 1
-    if not read_beads_enabled(project_root):
-        return 0
-    if phase_dir.name.split("-", 1)[0] in read_beads_config(project_root, "legacy_phases", []):
-        return 0
     try:
-        fields = _read_beads_md_frontmatter(phase_dir, "ship-gate", sys.stderr)
+        fields = _read_beads_md_frontmatter(phase, "ship-gate", sys.stderr)
     except (OSError, UnicodeDecodeError) as exc:
         print(f"ship-gate: BEADS.md unreadable ({_sanitize_notice_value(exc)})", file=sys.stderr)
         return 1
@@ -4152,24 +4136,21 @@ def ship_gate(phase_dir_arg):
     return 0
 
 
-def ship_override(phase_dir_arg):
+def ship_override(phase_dir_arg, ws=None):
     """D-05: record a `beads.ship_gate=false` bypass. Always attempts a
     durable `git commit --amend --trailer` first (load-bearing, never
     skipped on bd's account); independently attempts a best-effort `bd
     comment` mirror on the phase epic (fail-open, B6 -- bd unavailable or
     failing never changes the git half's outcome). Values come only from
     BEADS.md's own generated frontmatter, never a fresh live bd query."""
-    phase_dir = Path(phase_dir_arg).resolve()
-    fields = _read_beads_md_frontmatter(phase_dir)
+    phase = _verb_phase(phase_dir_arg, "ship-override", ws)
+    if phase is None:
+        return 0
+    fields = _read_beads_md_frontmatter(phase)
     if "epic" not in fields or "blocking_open" not in fields or "diverged" not in fields:
         print("ship-override: BEADS.md missing or incomplete -- nothing recorded")
         return 1
-
-    try:
-        project_root = phase_project_root(phase_dir)
-    except ValueError as exc:
-        print(f"ship-override: {exc}")
-        return 1
+    project_root = phase.root
 
     # The counts go into a git trailer and a bd comment: digits (or the
     # fail-closed `unknown` sentinel write_unknown emits when bd is down --
@@ -4244,6 +4225,12 @@ def main(argv=None):
 def _main(argv):
     parser = argparse.ArgumentParser(prog="sync.py")
     sub = parser.add_subparsers(dest="command", required=True)
+    # Every phase verb: <phase-dir | phase-number> [--ws NAME] [--auto] (gh#40;
+    # plan:pre passes "${PHASE} ${GSD_WS}", ship.md a `--auto` tail).
+    phase_p = argparse.ArgumentParser(add_help=False)
+    phase_p.add_argument("phase_dir", metavar="phase-dir|phase-number")
+    phase_p.add_argument("--ws")
+    phase_p.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     create_p = sub.add_parser(
         "create-issues", help="Sync a PLAN.md's tasks into bd issues under a phase epic"
     )
@@ -4256,52 +4243,50 @@ def _main(argv):
     close_p = sub.add_parser(
         "close-wave",
         help="Batch-close every completed task's issue across every plan in a wave",
+        parents=[phase_p],
     )
-    close_p.add_argument("phase_dir")
     close_p.add_argument("plan_ids", nargs="+")
     reconcile_p = sub.add_parser(
         "reconcile-stale-closed",
         help="Phase-wide idempotent backstop: close every task-complete issue still open in bd, across every plan in the phase (D-08)",
+        parents=[phase_p],
     )
-    reconcile_p.add_argument("phase_dir")
     recall_p = sub.add_parser(
         "beads-recall",
         help="Scan open bd issues and write BEADS-RECALL.md naming any issue touching this phase's scope",
+        parents=[phase_p],
     )
-    recall_p.add_argument("phase_dir")
     regen_p = sub.add_parser(
         "regenerate-beads-md",
         help="Fully overwrite BEADS.md from a live bd query (D-05..D-08 frontmatter/table shape)",
+        parents=[phase_p],
     )
-    regen_p.add_argument("phase_dir")
     close_epic_p = sub.add_parser(
         "close-phase-epic",
         help="Close the phase epic when VERIFICATION.md passed and every child is closed",
+        parents=[phase_p],
     )
-    close_epic_p.add_argument("phase_dir")
-    close_epic_p.add_argument("ignored", nargs=argparse.REMAINDER)  # ship.md's `--auto <ws>` tail
     reconcile_report_p = sub.add_parser(
         "reconcile-report",
         help="Read-only: list open recalled and non-plan epic-child tickets to reconcile before completing (gh-27)",
+        parents=[phase_p],
     )
-    reconcile_report_p.add_argument("phase_dir")
-    reconcile_report_p.add_argument("ignored", nargs=argparse.REMAINDER)  # ship.md's `--auto <ws>` tail
     wave_status_p = sub.add_parser(
         "wave-status-block",
         help="Regenerate BEADS.md then print a <beads_status> block naming this wave's issues",
+        parents=[phase_p],
     )
-    wave_status_p.add_argument("phase_dir")
     wave_status_p.add_argument("plan_ids", nargs="+")
     ship_override_p = sub.add_parser(
         "ship-override",
         help="Record a beads.ship_gate=false bypass via a git trailer plus a best-effort bd comment (D-05)",
+        parents=[phase_p],
     )
-    ship_override_p.add_argument("phase_dir")
     ship_gate_p = sub.add_parser(
         "ship-gate",
         help="Exit 0 when the ship:pre gate passes (beads disabled, legacy phase, or BEADS.md counts 0), else 1 (gh#37)",
+        parents=[phase_p],
     )
-    ship_gate_p.add_argument("phase_dir")
     sub.add_parser(
         "migrate-todos",
         help="One-shot migration of .planning/todos/pending/ entries into bd issues (B12)",
@@ -4310,59 +4295,26 @@ def _main(argv):
         "status",
         help="On-demand, read-only plan-task <-> bd issue mapping view for a phase, "
         "including orphans on both sides (B13)",
+        parents=[phase_p],
     )
-    status_p.add_argument("phase_dir", nargs="?", default=None)
     args = parser.parse_args(argv)
     # bd finds its database by walking up from cwd, so every verb pins it: a
     # verb without a path argument (status, migrate-todos,
     # resolve-task-content) falls back to the process cwd, not to "unpinned".
-    resolves_phase = args.command in ("close-phase-epic", "reconcile-report")
+    # A phase number pins the cwd's project, where gsd-core resolves it too.
     _set_bd_root(
-        args.phase_dir if getattr(args, "phase_dir", None) and not resolves_phase
+        args.phase_dir if getattr(args, "phase_dir", None)
         else Path(args.plan_path).resolve().parent if getattr(args, "plan_path", None)
         else None
     )
-    if resolves_phase:
-        # Pin bd from the resolved directory, never from the raw argument: a
-        # symlink or odd spelling must not select another project's database.
-        phase_dir = _resolve_phase_arg(args.phase_dir, args.command)
-        if phase_dir is None:
-            return 0
-        _set_bd_root(phase_dir)
-        args.phase_dir = str(phase_dir)
     if args.command == "resolve-task-content":
         return resolve_task_content(args.issue_id)
     if args.command == "create-issues":
-        # 17-02 Task 3 (D-06): the explicit CLI path's strip permission is
-        # governed by beads.sync_mode.
-        # Fail-open: an unresolvable project root falls back to the
-        # shipped authoritative default rather than raising.
-        try:
-            sync_mode_root = phase_project_root(Path(args.plan_path).resolve().parent)
-        except ValueError:
-            sync_mode_root = None
-        sync_mode = (
-            read_sync_mode(sync_mode_root) if sync_mode_root is not None else "authoritative"
-        )
-        return create_issues(args.plan_path, allow_strip=(sync_mode != "mirror"))
+        return create_issues(args.plan_path)
     if args.command == "close-wave":
-        return close_wave(args.phase_dir, args.plan_ids)
-    if args.command == "reconcile-stale-closed":
-        return reconcile_stale_closed(args.phase_dir)
-    if args.command == "beads-recall":
-        return beads_recall(args.phase_dir)
-    if args.command == "regenerate-beads-md":
-        return regenerate_beads_md(args.phase_dir)
-    if args.command == "close-phase-epic":
-        return close_phase_epic(args.phase_dir)
-    if args.command == "reconcile-report":
-        return reconcile_report(args.phase_dir)
+        return close_wave(args.phase_dir, args.plan_ids, args.ws)
     if args.command == "wave-status-block":
-        return render_wave_status_block(args.phase_dir, args.plan_ids)
-    if args.command == "ship-override":
-        return ship_override(args.phase_dir)
-    if args.command == "ship-gate":
-        return ship_gate(args.phase_dir)
+        return render_wave_status_block(args.phase_dir, args.plan_ids, args.ws)
     if args.command == "migrate-todos":
         try:
             project_root = find_project_root(Path.cwd())
@@ -4371,20 +4323,17 @@ def _main(argv):
             print(f"migrate-todos: {exc}", file=sys.stderr)
             return 1
         return migrate_todos(str(pending_dir))
-    if args.command == "status":
-        if args.phase_dir is not None:
-            return render_status_mapping(args.phase_dir)
-        try:
-            project_root = find_project_root(Path.cwd())
-        except ValueError as exc:
-            print(f"status: {exc}", file=sys.stderr)
-            return 1
-        default_dir = _resolve_default_phase_dir(project_root)
-        if default_dir is None:
-            print("no phase directory given and no default could be resolved from STATE.md")
-            return 1
-        return render_status_mapping(str(default_dir))
-    return 1
+    verb = {
+        "reconcile-stale-closed": reconcile_stale_closed,
+        "beads-recall": beads_recall,
+        "regenerate-beads-md": regenerate_beads_md,
+        "close-phase-epic": close_phase_epic,
+        "reconcile-report": reconcile_report,
+        "ship-override": ship_override,
+        "ship-gate": ship_gate,
+        "status": render_status_mapping,
+    }[args.command]
+    return verb(args.phase_dir, args.ws)
 
 
 if __name__ == "__main__":

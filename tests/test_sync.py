@@ -48,6 +48,16 @@ def tearDownModule():
     shutil.rmtree(_MODULE_TMP, ignore_errors=True)
 
 
+def _phase_with_config(tmp, payload=None):
+    """sync.Phase of a fresh .planning/phases/01-x under `tmp`, with
+    `payload` (None: no file) as its root config.json."""
+    phase_dir = Path(tmp) / ".planning" / "phases" / "01-x"
+    phase_dir.mkdir(parents=True)
+    if payload is not None:
+        (Path(tmp) / ".planning" / "config.json").write_text(payload, encoding="utf-8")
+    return sync.resolve_phase(phase_dir)
+
+
 def _bd_on_path():
     return shutil.which("bd") is not None
 
@@ -449,16 +459,6 @@ class TestDecimalPhase(unittest.TestCase):
             with self.subTest(phase_num=phase_num):
                 self.assertEqual(sync.phase_regex_token(phase_num), expected)
 
-    def test_phase_dir_prefix_boundary(self):
-        cases = {
-            "01": "01", "1": "01", "07": "07", "17": "17", "010": "010",
-            "01.5": "01.5", "1.5": "01.5", "10.1": "10.1", "11.1": "11.1",
-            "010.1": "010.1", "1.05": "01.05", "0": "00", "00": "00",
-        }
-        for phase_num, expected in cases.items():
-            with self.subTest(phase_num=phase_num):
-                self.assertEqual(sync.phase_dir_prefix(phase_num), expected)
-
     # -- Adjacency ---------------------------------------------------------
 
     def _header_pattern(self, phase_num):
@@ -487,7 +487,6 @@ class TestDecimalPhase(unittest.TestCase):
 
     def test_empty_phase_num_does_not_raise(self):
         self.assertEqual(sync.phase_regex_token(""), "0")
-        self.assertEqual(sync.phase_dir_prefix(""), "00")
 
     def test_get_phase_header_empty_phase_raises_semantic_value_error(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -498,20 +497,16 @@ class TestDecimalPhase(unittest.TestCase):
         self.assertIn("no ROADMAP.md header found", str(ctx.exception))
 
     @mock.patch("subprocess.run")
-    def test_beads_recall_survives_missing_roadmap_with_empty_padded_phase(self, mock_run):
-        """padded_phase derives from phase_dir.name.split('-', 1)[0], which
-        is '' for a directory with no leading numeric token. extract_phase_
-        mentions then raises FileNotFoundError (an OSError subclass) reading
-        a missing ROADMAP.md; beads_recall's existing
-        except (OSError, ValueError) must still let it write a
-        BEADS-RECALL.md rather than crash."""
+    def test_beads_recall_survives_missing_roadmap(self, mock_run):
+        """gsd-core reports no roadmap_path when ROADMAP.md is absent;
+        beads_recall must still write a BEADS-RECALL.md rather than crash."""
         mock_run.side_effect = _make_beads_recall_bd_side_effect("[]\n")
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-            phase_dir = tmp_path / ".planning" / "phases" / "-emptyprefix"
+            phase_dir = tmp_path / ".planning" / "phases" / "01-noroadmap"
             phase_dir.mkdir(parents=True)
             exit_code = sync.beads_recall(str(phase_dir))
-            out_path = phase_dir / "-BEADS-RECALL.md"
+            out_path = phase_dir / "01-BEADS-RECALL.md"
 
             self.assertEqual(exit_code, 0)
             self.assertTrue(out_path.exists())
@@ -561,21 +556,6 @@ class TestDecimalPhase(unittest.TestCase):
                 m = sync.PLAN_FILE_RE.match(filename)
                 self.assertIsNotNone(m)
                 self.assertEqual(m.group(1), expected_key)
-
-    # -- Path-safety (T-17-01-03) -----------------------------------------
-
-    def test_resolve_default_phase_dir_rejects_path_separator(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            planning_dir = tmp_path / ".planning"
-            (planning_dir / "phases").mkdir(parents=True)
-            (planning_dir / "STATE.md").write_text(
-                "---\ncurrent_phase: ../../etc\n---\n\n"
-                "## Accumulated Context\n\n### Blockers/Concerns\n\nNone yet.\n",
-                encoding="utf-8",
-            )
-            result = sync._resolve_default_phase_dir(tmp_path)
-        self.assertIsNone(result)
 
     # -- Idempotency -------------------------------------------------------
 
@@ -1750,7 +1730,7 @@ class TestProjectLockFile(unittest.TestCase):
         phase = planning / "phases" / "01-x"
         err, out = io.StringIO(), io.StringIO()
         with contextlib.redirect_stderr(err), contextlib.redirect_stdout(out):
-            sync._skip_bd_unavailable(planning, "label")  # must return normally
+            sync._skip_bd_unavailable(planning / "STATE.md", "label")  # must return normally
             with mock.patch.object(sync, "_BD_CWD", str(root)), \
                     mock.patch.object(sync, "_open_key_rows", return_value=[{"id": "p-1"}]):
                 self.assertEqual(sync.ensure_issue("gsd-key:k", ["bd", "create", "t"], "task"), "p-1")
@@ -1986,7 +1966,7 @@ class TestPhaseProjectRoot(unittest.TestCase):
     def test_skip_bd_unavailable_notes_the_real_state_md(self):
         root, phase_dir, _ = self._ws()
         with contextlib.redirect_stdout(io.StringIO()):
-            sync._skip_bd_unavailable(phase_dir, "label")
+            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
         self.assertIn("label skipped", (root / ".planning" / "STATE.md").read_text(encoding="utf-8"))
 
     def _probe(self, list_rc, where_rc, init_rc=1):
@@ -2007,7 +1987,7 @@ class TestPhaseProjectRoot(unittest.TestCase):
         self.assertFalse(self._probe(1, 1))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            sync._skip_bd_unavailable(phase_dir, "label")
+            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
         self.assertIn("bd init", out.getvalue())
         self.assertNotIn(sync.NOTICE, out.getvalue())
         self.assertIn("bd init", (root / ".planning" / "STATE.md").read_text(encoding="utf-8"))
@@ -2045,7 +2025,7 @@ class TestPhaseProjectRoot(unittest.TestCase):
         self.assertFalse(self._probe(1, 0))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            sync._skip_bd_unavailable(phase_dir, "label")
+            sync._skip_bd_unavailable(sync._phase_state(phase_dir), "label")
         self.assertIn(sync.NOTICE, out.getvalue())
 
     def test_main_pins_bd_to_the_real_root_for_phase_and_plan_args(self):
@@ -6331,7 +6311,8 @@ class TestReconcileReport(unittest.TestCase):
             (phase_dir / "01-BEADS-RECALL.md").write_text(
                 "---\nrecall_status: ok\n---\n\n" + body, encoding="utf-8"
             )
-            self.assertEqual(sync._recalled_ids(phase_dir), ["old-1", "old-2"])
+            phase = sync.Phase(phase_dir, "01", Path(tmp), None, None, None, None)
+            self.assertEqual(sync._recalled_ids(phase), ["old-1", "old-2"])
 
     def test_bd_unavailable_reconcile_notes_its_own_notice_and_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -6744,7 +6725,7 @@ class TestBeadsMdRegeneration(unittest.TestCase):
             with mock.patch.object(sync, "bd_available", return_value=False), \
                     contextlib.redirect_stdout(io.StringIO()):
                 exit_code = sync.regenerate_beads_md(str(phase_dir))
-            fields = sync._read_beads_md_frontmatter(phase_dir)
+            fields = sync._read_beads_md_frontmatter(sync.resolve_phase(phase_dir))
             self.assertEqual(exit_code, 0)
             self.assertEqual(fields["blocking_open"], "unknown")
             self.assertEqual(fields["diverged"], "unknown")
@@ -7354,6 +7335,58 @@ class TestShipPreGenericDispatch(unittest.TestCase):
         self.assertEqual(outcomes, [True, False])
         self.assertIn('ship-gate "$GSD_GATE_PHASE_DIR"', predicate["command"])
 
+    @unittest.skipUnless(
+        _gsd_tools_path() is not None and shutil.which("node") is not None,
+        "gsd-tools.cjs / node not found",
+    )
+    def test_ws_enabled_gate_blocks_when_root_disabled_live(self):
+        """gh#40 D6: root beads.enabled false, workstream w true. gsd-core
+        renders the ship:pre gate for --ws w, and ship-gate reads w's config:
+        it blocks without a clean BEADS.md and passes with one."""
+        source_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "bundle-src"
+            bundle.mkdir()
+            for entry in ("capability.json", "scripts", "skills", "fragments"):
+                src = source_root / entry
+                if src.is_dir():
+                    shutil.copytree(src, bundle / entry, ignore=shutil.ignore_patterns("__pycache__"))
+                else:
+                    shutil.copy2(src, bundle / entry)
+            home = root / "home"
+            shutil.copytree(bundle / "scripts", home / ".gsd" / "capabilities" / "beads" / "scripts")
+            env = {**os.environ, "HOME": str(home), "GSD_HOME": str(home)}
+            (root / ".planning").mkdir()
+            (root / ".planning" / "config.json").write_text('{"beads": {"enabled": false}}', encoding="utf-8")
+            ws_config = root / ".planning" / "workstreams" / "w" / "config.json"
+            ws_config.parent.mkdir(parents=True)
+            ws_config.write_text('{"beads": {"enabled": true}}', encoding="utf-8")
+            phase_dir = ws_config.parent / "phases" / "03-enforcement"
+            phase_dir.mkdir(parents=True)
+
+            def tools(*args):
+                result = subprocess.run(
+                    ["node", str(_gsd_tools_path()), *args],
+                    cwd=str(root), capture_output=True, text=True, timeout=30, env=env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                return result.stdout
+
+            tools("capability", "install", str(bundle), "--scope", "project", "--yes")
+            hooks = json.loads(tools("loop", "render-hooks", "ship:pre", "--ws", "w", "--raw"))["activeHooks"]
+            (predicate,) = [h["check"]["predicate"] for h in hooks if h.get("capId") == "beads" and h.get("kind") == "gate"]
+            outcomes = []
+            for beads_md in (None, self._beads_md_text(blocking_open=0, diverged=0)):
+                if beads_md is not None:
+                    (phase_dir / "03-BEADS.md").write_text(beads_md, encoding="utf-8")
+                outcomes.append(json.loads(tools(
+                    "check", "predicate", "--predicate", json.dumps(predicate),
+                    "--project-dir", str(root), "--phase-dir", str(phase_dir),
+                    "--phase-number", "03", "--raw",
+                ))["block"])
+        self.assertEqual(outcomes, [True, False])
+
     def test_ship_step_checks_legacy_phases_before_blocking(self):
         text = (Path(__file__).resolve().parents[1] / "skills/beads-status/SKILL.md").read_text(encoding="utf-8")
         step = text[text.index("## Step 2c"):]
@@ -7716,7 +7749,7 @@ class TestOnDemandStatus(unittest.TestCase):
         self.assertIn("01-09-PLAN.md: Task 2: Status thing 2", out)
 
     @mock.patch("subprocess.run")
-    def test_status_command_with_no_argument_resolves_default_phase_dir(self, mock_run):
+    def test_status_command_accepts_a_phase_number(self, mock_run):
         rows = json.dumps(
             [{"id": "status-epic.1", "title": "Status thing 1", "status": "open", "dependencies": []}]
         )
@@ -7734,7 +7767,7 @@ class TestOnDemandStatus(unittest.TestCase):
             try:
                 captured = io.StringIO()
                 with contextlib.redirect_stdout(captured):
-                    exit_code = sync.main(["status"])
+                    exit_code = sync.main(["status", "1"])
             finally:
                 os.chdir(cwd)
 
@@ -8136,27 +8169,18 @@ class TestMilestoneEpic(unittest.TestCase):
 
     def test_read_epic_per_defaults_to_phase_when_config_absent(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            (tmp_path / ".planning").mkdir()
-            self.assertEqual(sync.read_epic_per(tmp_path), "phase")
+            self.assertEqual(sync.read_epic_per(_phase_with_config(tmp)), "phase")
 
     def test_read_epic_per_returns_configured_value(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            planning_dir = tmp_path / ".planning"
-            planning_dir.mkdir()
-            (planning_dir / "config.json").write_text(
-                json.dumps({"beads": {"epic_per": "milestone"}}), encoding="utf-8"
-            )
-            self.assertEqual(sync.read_epic_per(tmp_path), "milestone")
+            phase = _phase_with_config(tmp, json.dumps({"beads": {"epic_per": "milestone"}}))
+            self.assertEqual(sync.read_epic_per(phase), "milestone")
 
-    def test_read_epic_per_defaults_to_phase_on_malformed_json(self):
+    def test_read_epic_per_is_unknown_on_malformed_json(self):
         with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            planning_dir = tmp_path / ".planning"
-            planning_dir.mkdir()
-            (planning_dir / "config.json").write_text("{not valid json", encoding="utf-8")
-            self.assertEqual(sync.read_epic_per(tmp_path), "phase")
+            phase = _phase_with_config(tmp, "{not valid json")
+            with self.assertRaises(sync.GsdToolsError):
+                sync.read_epic_per(phase)
 
     def test_milestone_epic_title_matches_state_frontmatter(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -8211,13 +8235,7 @@ class TestMilestoneEpic(unittest.TestCase):
             tmp_path, phase_dirs = _write_milestone_workspace(
                 Path(tmp), ["01-substrate"], epic_per="milestone"
             )
-            epic_id, needs_write, stale = sync.resolve_epic(
-                "",
-                str(tmp_path / ".planning" / "ROADMAP.md"),
-                "01",
-                phase_dirs["01-substrate"],
-                tmp_path,
-            )
+            epic_id, needs_write, stale = sync.resolve_epic("", sync.resolve_phase(phase_dirs["01-substrate"]))
 
         self.assertTrue(needs_write)
         self.assertIsNone(stale)
@@ -8479,11 +8497,7 @@ class TestReadBeadsEnabled(unittest.TestCase):
 
     def _enabled_for(self, payload):
         with tempfile.TemporaryDirectory() as tmp:
-            planning_dir = Path(tmp) / ".planning"
-            planning_dir.mkdir()
-            if payload is not None:
-                (planning_dir / "config.json").write_text(payload, encoding="utf-8")
-            return sync.read_beads_enabled(Path(tmp))
+            return sync.read_beads_enabled(_phase_with_config(tmp, payload))
 
     def test_absent_config_resolves_to_shipped_default_true(self):
         self.assertTrue(self._enabled_for(None))
@@ -8494,8 +8508,9 @@ class TestReadBeadsEnabled(unittest.TestCase):
     def test_explicit_true_is_honored(self):
         self.assertTrue(self._enabled_for(json.dumps({"beads": {"enabled": True}})))
 
-    def test_malformed_json_resolves_to_true(self):
-        self.assertTrue(self._enabled_for("{not json"))
+    def test_malformed_json_is_unknown(self):
+        with self.assertRaises(sync.GsdToolsError):
+            self._enabled_for("{not json")
 
     def test_absent_beads_object_resolves_to_true(self):
         self.assertTrue(self._enabled_for(json.dumps({"workflow": {"auto_advance": True}})))
@@ -8767,7 +8782,8 @@ class TestClosePhaseEpic(unittest.TestCase):
         rc, closes, out = self._run(phase_dir, [{"id": "c1", "status": "closed"}], regen=1)
         self.assertEqual((rc, closes), (0, []))
         self.assertEqual(len(out.strip().splitlines()), 1)
-        self.regen.assert_called_once_with(str(phase_dir))
+        self.regen.assert_called_once()
+        self.assertEqual(self.regen.call_args.args[0].dir, phase_dir.resolve())
 
     def test_regenerate_runs_before_beads_md_is_read(self):
         _, phase_dir = self._ws(counts=("0", "0"))
@@ -8825,7 +8841,7 @@ class TestClosePhaseEpic(unittest.TestCase):
         with mock.patch.object(sync, "close_phase_epic", return_value=0) as close, \
              contextlib.redirect_stdout(io.StringIO()):
             sync.main(["close-phase-epic", str(phase_dir)])
-        close.assert_called_once_with(str(phase_dir))
+        close.assert_called_once_with(str(phase_dir), None)
 
 
 class TestReadSyncMode(unittest.TestCase):
@@ -8836,11 +8852,7 @@ class TestReadSyncMode(unittest.TestCase):
 
     def _mode_for(self, payload):
         with tempfile.TemporaryDirectory() as tmp:
-            planning_dir = Path(tmp) / ".planning"
-            planning_dir.mkdir()
-            if payload is not None:
-                (planning_dir / "config.json").write_text(payload, encoding="utf-8")
-            return sync.read_sync_mode(Path(tmp))
+            return sync.read_sync_mode(_phase_with_config(tmp, payload))
 
     def test_absent_config_resolves_to_authoritative_default(self):
         self.assertEqual(self._mode_for(None), "authoritative")
@@ -8853,8 +8865,9 @@ class TestReadSyncMode(unittest.TestCase):
     def test_explicit_off_is_honored(self):
         self.assertEqual(self._mode_for(json.dumps({"beads": {"sync_mode": "off"}})), "off")
 
-    def test_malformed_json_resolves_to_authoritative_default(self):
-        self.assertEqual(self._mode_for("{not json"), "authoritative")
+    def test_malformed_json_is_unknown(self):
+        with self.assertRaises(sync.GsdToolsError):
+            self._mode_for("{not json")
 
 
 class TestCreateIssuesCliSyncModeGate(unittest.TestCase):
@@ -10001,7 +10014,7 @@ class TestBdRunsFromProjectRoot(unittest.TestCase):
         # directory outside the project (a hook's cwd) must still pin the root.
         # Each verb's body is stubbed to record the cwd run_bd would receive.
         cases = (
-            (["status"], "render_status_mapping"),
+            (["status", "1"], "render_status_mapping"),
             (["migrate-todos"], "migrate_todos"),
             (["resolve-task-content", "x-1"], "resolve_task_content"),
         )
@@ -10016,7 +10029,6 @@ class TestBdRunsFromProjectRoot(unittest.TestCase):
                 os.chdir(sub)
                 try:
                     with mock.patch.object(sync, target, side_effect=lambda *a: seen.append(sync._BD_CWD) or 0), \
-                            mock.patch.object(sync, "_resolve_default_phase_dir", return_value=root), \
                             contextlib.redirect_stdout(io.StringIO()), \
                             contextlib.redirect_stderr(io.StringIO()):
                         sync.main(argv)
@@ -10204,7 +10216,7 @@ class TestBdUnavailableSkip(unittest.TestCase):
                     blockers[0][1], f"bd unavailable -- {label} skipped (B6/D-08)"
                 )
 
-    def test_no_planning_root_still_notices_without_blocker(self):
+    def test_no_planning_root_is_skipped_without_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp) / "phase"
             d.mkdir()
@@ -10214,7 +10226,7 @@ class TestBdUnavailableSkip(unittest.TestCase):
                  contextlib.redirect_stdout(out):
                 rc = sync.reconcile_stale_closed(str(d))
         self.assertEqual(rc, 0)
-        self.assertIn(sync.NOTICE, out.getvalue())
+        self.assertIn("skipped", out.getvalue())
         blocker.assert_not_called()
 
 
@@ -10296,7 +10308,7 @@ class TestParserNits27(unittest.TestCase):
             (dirs["01-substrate"] / "01-01-PLAN.md").write_text(
                 plan_text.replace("---\n", "---\nbeads_epic: legacy-epic.1\n", 1), encoding="utf-8"
             )
-            self.assertEqual(sync.resolve_milestone_epic(root), "legacy-epic.1")
+            self.assertEqual(sync.resolve_milestone_epic(sync.resolve_phase(dirs["01-substrate"])), "legacy-epic.1")
         self.assertEqual(TestCreateIssues._create_argvs(mock_run.call_args_list, "epic"), [])
 
     def test_blank_key_never_captures_the_next_line(self):
@@ -10325,7 +10337,7 @@ class TestParserNits27(unittest.TestCase):
             (dirs["01-substrate"] / "01-01-PLAN.md").write_text(
                 plan_text.replace("---\n", "---\nbeads_epic: legacy-epic.1\n", 1), encoding="utf-8"
             )
-            self.assertEqual(sync.resolve_milestone_epic(root), "legacy-epic.1")
+            self.assertEqual(sync.resolve_milestone_epic(sync.resolve_phase(dirs["01-substrate"])), "legacy-epic.1")
 
     @mock.patch("subprocess.run")
     def test_missing_milestone_key_degrades_through_create_issues_fail_open(self, mock_run):
@@ -10409,13 +10421,16 @@ class TestMainRootGuards27(unittest.TestCase):
 
     def test_commands_without_planning_root_exit_1_with_message(self):
         with tempfile.TemporaryDirectory() as tmp:
+            rc, err = self._main(["migrate-todos"], tmp)
+        self.assertEqual(rc, 1)
+        self.assertIn(".planning", err)
+
+    def test_create_issues_outside_a_phase_is_skipped(self):
+        with tempfile.TemporaryDirectory() as tmp:
             plan = Path(tmp) / "01-01-PLAN.md"
             plan.write_text("x", encoding="utf-8")
-            for argv in (["migrate-todos"], ["status"], ["create-issues", str(plan)]):
-                with self.subTest(argv=argv):
-                    rc, err = self._main(argv, tmp)
-                    self.assertEqual(rc, 1)
-                    self.assertIn(".planning", err)
+            rc, _ = self._main(["create-issues", str(plan)], tmp)
+        self.assertEqual(rc, 0)
 
 
 class TestRegenFailClosedV1(unittest.TestCase):
@@ -11597,10 +11612,9 @@ class TestShipPreLiveRecheck(unittest.TestCase):
 
 
 class TestPhaseArgResolution(unittest.TestCase):
-    """reconcile-report and close-phase-epic accept ship.md's
-    `<PHASE_NUMBER> --auto <GSD_WS>` tail and resolve a bare phase token; an
-    unresolvable arg is one fixed stdout
-    line, exit 0, and no STATE.md blocker."""
+    """reconcile-report and close-phase-epic accept `<phase> [--ws W] [--auto]`
+    and resolve a phase number through gsd-core; an unresolvable arg is one
+    stdout skip line, exit 0, and no STATE.md blocker."""
 
     def _main(self, command, argv):
         out = io.StringIO()
@@ -11614,25 +11628,23 @@ class TestPhaseArgResolution(unittest.TestCase):
             os.chdir(tmp)
             try:
                 with mock.patch.object(sync, "bd_available", return_value=False), \
-                     mock.patch.object(sync, "read_epic_per", side_effect=lambda root: seen.append(root) or "milestone"), \
-                     mock.patch.object(sync, "phase_project_root", wraps=sync.phase_project_root) as ppr, \
+                     mock.patch.object(sync, "read_epic_per", return_value="milestone"), \
+                     mock.patch.object(sync, "read_beads_enabled", side_effect=lambda phase: seen.append(phase.dir) or True), \
                      contextlib.redirect_stdout(out):
                     rc = sync.main([command, *argv])
             finally:
                 os.chdir(prev)
             state_after = (tmp / ".planning" / "STATE.md").read_text(encoding="utf-8")
-            # main() itself probes with the raw argument first; the command's
-            # own call carries the resolved Path.
-            first = next((c.args[0] for c in ppr.call_args_list if isinstance(c.args[0], Path)), None)
+            first = seen[0] if seen else None
             return rc, out.getvalue(), first, phase_dir, state_before == state_after
 
     def test_resolvable_args_reach_the_command(self):
         for command in ("reconcile-report", "close-phase-epic"):
-            for argv in (["1", "--auto"], ["1", "--auto", "ws"], ["1"], ["01"], ["<path>"]):
+            for argv in (["1", "--auto"], ["1"], ["01"], ["<path>"]):
                 with self.subTest(command=command, argv=argv):
                     rc, out, first, phase_dir, _ = self._main(command, argv)
                     self.assertEqual(rc, 0)
-                    self.assertNotIn("phase directory not found", out)
+                    self.assertNotIn(f"{command}:", out)
                     self.assertEqual(first, phase_dir)
 
     def test_unresolvable_arg_prints_one_fixed_line_and_no_blocker(self):
@@ -11641,7 +11653,7 @@ class TestPhaseArgResolution(unittest.TestCase):
                 with self.subTest(command=command, argv=argv):
                     rc, out, first, _, state_same = self._main(command, argv)
                     self.assertEqual(rc, 0)
-                    self.assertEqual(out, f"{command}: phase directory not found -- skipped\n")
+                    self.assertRegex(out, rf"\A{command}: [^\n]* -- skipped\n\Z")
                     self.assertIsNone(first)
                     self.assertTrue(state_same)
 
@@ -11705,15 +11717,9 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
 
     # -- gsd-core verification.status freshness -------------------------
 
-    def _fresh_run(self, phase_dir, query, tool=True):
-        """Run close with a fake gsd-tools; `query` is a CompletedProcess or an
-        exception to raise. Returns (closes, node_calls, out)."""
-        cfg = tempfile.TemporaryDirectory()
-        self.addCleanup(cfg.cleanup)
-        if tool:
-            tools = Path(cfg.name) / "gsd-core" / "bin" / "gsd-tools.cjs"
-            tools.parent.mkdir(parents=True)
-            tools.write_text("// fake\n", encoding="utf-8")
+    def _fresh_run(self, phase_dir, query):
+        """Run close with a faked `verification.status` query; `query` is a
+        CompletedProcess or an exception to raise. Returns (closes, node_calls, out)."""
         node_calls = []
         bd_calls, bd_side = self._bd(self.CLOSED)
 
@@ -11726,8 +11732,7 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
             return bd_side(argv, **kwargs)
 
         out = io.StringIO()
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": cfg.name}), \
-             mock.patch.object(sync, "bd_available", return_value=True), \
+        with mock.patch.object(sync, "bd_available", return_value=True), \
              mock.patch.object(sync, "regenerate_beads_md", return_value=0), \
              mock.patch("subprocess.run", side_effect=side), \
              contextlib.redirect_stdout(out):
@@ -11760,17 +11765,16 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
 
     def test_unavailable_or_unusable_query_falls_back_to_frontmatter(self):
         cases = {
-            "tool missing": (None, False),
-            "garbage": (_completed(0, stdout="rm -rf / passed\n"), True),
-            "empty": (_completed(0, stdout=""), True),
-            "nonzero": (_completed(1, stdout="stale\n", stderr="boom"), True),
-            "timeout": (subprocess.TimeoutExpired(["node"], 1), True),
-            "oserror": (OSError("no node"), True),
+            "garbage": _completed(0, stdout="rm -rf / passed\n"),
+            "empty": _completed(0, stdout=""),
+            "nonzero": _completed(1, stdout="stale\n", stderr="boom"),
+            "timeout": subprocess.TimeoutExpired(["node"], 1),
+            "oserror": OSError("no node"),
         }
-        for name, (query, tool) in cases.items():
+        for name, query in cases.items():
             with self.subTest(case=name):
                 _, phase_dir = self._ws()
-                closes, _, _ = self._fresh_run(phase_dir, query, tool=tool)
+                closes, _, _ = self._fresh_run(phase_dir, query)
                 self.assertEqual(len(closes), 1)
 
     def test_stale_query_not_asked_when_frontmatter_not_passed(self):
@@ -11784,9 +11788,7 @@ class TestClosePhaseEpicHardening(unittest.TestCase):
         _, phase_dir = self._ws()
         _, closes, _ = self._run(phase_dir, self.CLOSED)
         self.assertEqual(len(closes), 1)
-        self.assertEqual(
-            self.regen.call_args_list, [mock.call(str(phase_dir)), mock.call(str(phase_dir))]
-        )
+        self.assertEqual([c.args[0].dir for c in self.regen.call_args_list], [phase_dir.resolve()] * 2)
 
     def test_no_second_regenerate_after_a_refusal(self):
         _, phase_dir = self._ws()
@@ -11864,8 +11866,9 @@ class TestReconcileReportHardening(unittest.TestCase):
 
 
 class TestPhaseArgConfinement(unittest.TestCase):
-    """`_resolve_phase_arg`: every spelling is confined to a direct,
-    non-symlink child of the cwd project's .planning/phases."""
+    """`resolve_phase`: a number or bare name resolves in the cwd's project
+    through gsd-core; a path resolves only when it is a gsd-core phase
+    directory that round-trips to itself."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -11881,11 +11884,12 @@ class TestPhaseArgConfinement(unittest.TestCase):
         self.other_phase = _write_wave_workspace(self.other, [], with_state=True)
         self.addCleanup(setattr, sync, "_BD_CWD", None)
 
-    def _resolve(self, arg, cwd=None, command="close-phase-epic"):
-        out = io.StringIO()
-        with _in_dir(cwd or self.root), contextlib.redirect_stdout(out):
-            got = sync._resolve_phase_arg(arg, command)
-        return got, out.getvalue()
+    def _resolve(self, arg, cwd=None):
+        with _in_dir(cwd or self.root):
+            try:
+                return sync.resolve_phase(arg).dir
+            except ValueError:
+                return None
 
     def test_accepted_spellings(self):
         link_free = {
@@ -11893,38 +11897,40 @@ class TestPhaseArgConfinement(unittest.TestCase):
             "number": ("3", self.root, self.phase_x),
             "padded number": ("03", self.root, self.phase_x),
             "relative path from root": (".planning/phases/03-x", self.root, self.phase_x),
-            "relative path from subdir": (".planning/phases/03-x", self.root / "sub", self.phase_x),
+            "relative path from subdir": ("../.planning/phases/03-x", self.root / "sub", self.phase_x),
             "name from subdir": ("03-x", self.root / "sub", self.phase_x),
             "absolute": (str(self.phase_x), self.root, self.phase_x),
+            "absolute in another project": (str(self.other_phase), self.root, self.other_phase),
             "dotdot that stays in root": (".planning/phases/01-substrate/../03-x", self.root, self.phase_x),
         }
         for label, (arg, cwd, want) in link_free.items():
             with self.subTest(label):
-                got, out = self._resolve(arg, cwd)
-                self.assertEqual((got, out), (want, ""))
+                self.assertEqual(self._resolve(arg, cwd), want)
+
+    def test_symlink_path_resolves_to_its_target_phase(self):
+        (self.root / ".planning" / "phases" / "link").symlink_to(self.phase_x)
+        for arg in (".planning/phases/link", str(self.root / ".planning" / "phases" / "link")):
+            with self.subTest(arg=arg):
+                self.assertEqual(self._resolve(arg), self.phase_x)
 
     def test_rejected_spellings_print_one_fixed_line(self):
         (self.root / ".planning" / "phases" / "link").symlink_to(self.phase_x)
         (self.root / ".planning" / "phases" / "out-link").symlink_to(self.other_phase)
         rejected = {
-            "absolute outside root": str(self.other_phase),
             "dotdot traversal": ".planning/phases/03-x/../..",
             "dotdot to root": "..",
             "project root": str(self.root),
             "nested below a phase": ".planning/phases/03-x/sub",
             "symlink by name": "link",
-            "symlink by relative path": ".planning/phases/link",
-            "symlink by absolute path": str(self.root / ".planning" / "phases" / "link"),
             "symlink to other project": "out-link",
             "missing": "99-none",
+            "missing path": ".planning/phases/99-none",
             "empty": "",
         }
         (self.phase_x / "sub").mkdir()
         for label, arg in rejected.items():
             with self.subTest(label):
-                got, out = self._resolve(arg)
-                self.assertIsNone(got)
-                self.assertEqual(out, "close-phase-epic: phase directory not found -- skipped\n")
+                self.assertIsNone(self._resolve(arg))
 
     def test_main_pins_bd_from_the_resolved_directory(self):
         # a symlinked phase dir pointing into another project must not pick
@@ -11939,7 +11945,7 @@ class TestPhaseArgConfinement(unittest.TestCase):
                     rc = sync.main([command, "out-link"])
                 self.assertEqual(rc, 0)
                 self.assertEqual(seen, [])
-                self.assertIn("not found", out.getvalue())
+                self.assertIn("skipped", out.getvalue())
 
     def test_main_pin_is_the_resolved_projects_root(self):
         (self.root / ".planning" / "config.json").write_text(
@@ -11947,7 +11953,7 @@ class TestPhaseArgConfinement(unittest.TestCase):
         )
         (self.phase / "01-VERIFICATION.md").write_text("---\nstatus: passed\n---\n", encoding="utf-8")
         for command in ("close-phase-epic", "reconcile-report"):
-            for arg in ("1", "01-substrate", ".planning/phases/01-substrate", str(self.phase)):
+            for arg in ("1", "01-substrate", "../.planning/phases/01-substrate", str(self.phase)):
                 with self.subTest(command=command, arg=arg):
                     seen = []
                     with _in_dir(self.root / "sub"), \
@@ -11989,10 +11995,7 @@ class TestPhaseArgConfinement(unittest.TestCase):
                             return _completed(0, stdout=json.dumps([{"id": argv[2], "status": "closed"}]))
                         return _completed(0, stdout="[]\n")
 
-                    cfg = tempfile.mkdtemp()
-                    self.addCleanup(shutil.rmtree, cfg, True)
                     with _in_dir(root), \
-                         mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": cfg}), \
                          mock.patch.object(sync, "bd_available", return_value=True), \
                          mock.patch.object(sync, "regenerate_beads_md", return_value=0), \
                          mock.patch("subprocess.run", side_effect=side), \

@@ -13,6 +13,8 @@ HOME=$(mktemp -d) bash tests/test-prime-skill-ids.sh
 HOME=$(mktemp -d) TMPDIR=/dev/shm bash tests/test-capability-auto-install.sh
 ```
 
+Every phase verb asks gsd-core (`gsd-tools.cjs`), so the Python suites need gsd-core 1.25.0 installed and `CLAUDE_CONFIG_DIR` pointing at its config dir (CI: `.github/workflows/ci.yml`); without it the verb tests fail.
+
 `test-capability-auto-install.sh` case24 needs a gsd-core source checkout at `$GSD_CORE_REPO` (default `../gsd-core`, a git clone; CI uses `.ci/gsd-core`) and stops the script there without one; cases 1-23 are hermetic.
 
 ## Layout
