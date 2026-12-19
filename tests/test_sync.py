@@ -10389,6 +10389,31 @@ class TestBatchedSyncCalls(unittest.TestCase):
         self.assertIn("beads-id tracer-f5x.1 not found in bd", out.getvalue())
         self.assertEqual([c.args[0] for c in mock_run.call_args_list if c.args[0][:3] == ["bd", "dep", "add"]], [])
 
+    def test_no_edge_names_a_prereq_id_absent_from_bd(self):
+        """gsd-beads-i7e7.77: the prerequisite plan's stale last-task id is no
+        endpoint; the same batched lookup covers it."""
+        plan = (FIXTURES_DIR / "plan-synced.md").read_text(encoding="utf-8")
+        plan = plan.replace("depends_on: []", 'depends_on: ["01-00"]', 1)
+        prereq = (FIXTURES_DIR / "plan-single.md").read_text(encoding="utf-8").replace(
+            "  <name>Task 1: Do the thing</name>",
+            "  <name>Task 1: Do the thing</name>\n  <beads-id>tracer-f5x.9</beads-id>",
+            1,
+        )
+        base = self._bd()
+
+        def _se(argv, **kw):
+            if argv[:3] == ["bd", "list", "--id"]:
+                return _completed(0, stdout='[{"id": "tracer-f5x.1"}, {"id": "tracer-f5x.2"}]')
+            return base(argv, **kw)
+
+        rc, calls = self._sync(plan, _se, extra_plans=[("01-00-PLAN.md", prereq)])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len([c for c in calls if c[:3] == ["bd", "list", "--id"]]), 1)
+        self.assertEqual(
+            [c for c in calls if c[:3] == ["bd", "dep", "add"]],
+            [["bd", "dep", "add", "tracer-f5x.2", "--depends-on", "tracer-f5x.1"]],
+        )
+
     def test_edge_to_a_prereq_synced_later_is_added_on_a_later_run(self):
         plan = (FIXTURES_DIR / "plan-synced.md").read_text(encoding="utf-8")
         plan = plan.replace("depends_on: []", 'depends_on: ["01-00"]', 1)

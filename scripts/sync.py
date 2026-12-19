@@ -2946,6 +2946,16 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
     plan_filename_stem = plan_path.stem  # display prefix only; identity is Phase.plan_key
     ordinal_prefix = "-".join(plan_filename_stem.split("-")[:2])
 
+    prereq_last_ids = []
+    for token, prereq_id in zip(parse_depends_on(frontmatter), prereq_plan_ids):
+        last_id = prereq_id and resolve_prereq_last_task_id(phase, prereq_id)
+        if last_id is None:
+            print(
+                f"prerequisite plan {_sanitize_notice_value(token)} not yet synced -- "
+                "skipping cross-plan edge"
+            )
+        else:
+            prereq_last_ids.append(last_id)
     # B6/D-08 covers not just bd-absent-at-probe-time but bd-failing mid-run
     # (locked, transient, permission) -- the up-front bd_available() probe
     # cannot see a failure that only happens once we start writing. Any
@@ -2965,10 +2975,12 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
         for issue_id in stored.values():
             if not SAFE_BD_ID_RE.fullmatch(issue_id):
                 raise RuntimeError(f"unsafe stored beads-id: {issue_id!r}")
-        known_rows = _bd_rows_by_id(stored.values())
+        # gsd-beads-i7e7.77: prerequisite ids ride along to learn which exist.
+        prereq_checked = [i for i in prereq_last_ids if SAFE_BD_ID_RE.fullmatch(i)]
+        known_rows = _bd_rows_by_id([*stored.values(), *prereq_checked])
         # O2: a binding to another scope's or phase's issue (written before
         # scoped keys) is never written through; a human repairs it.
-        foreign = [f"{i}: {r}" for i, row in known_rows.items() if (r := phase.foreign(row))]
+        foreign = [f"{i}: {r}" for i, row in known_rows.items() if i in stored.values() and (r := phase.foreign(row))]
         if foreign:
             return _fail_preflight(phase.state_path, (
                 f"create-issues: {plan_path.name} is bound to issues outside its scope or phase "
@@ -3163,16 +3175,6 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
                 print(f"create-issues: orphan close failed for {_sanitize_notice_value(orphan_id)} (details on stderr)")
                 print(f"create-issues: orphan close failed: {close_result.stderr.strip()}", file=sys.stderr)
 
-    prereq_last_ids = []
-    for token, prereq_id in zip(parse_depends_on(frontmatter), prereq_plan_ids):
-        last_id = prereq_id and resolve_prereq_last_task_id(phase, prereq_id)
-        if last_id is None:
-            print(
-                f"prerequisite plan {_sanitize_notice_value(token)} not yet synced -- "
-                "skipping cross-plan edge"
-            )
-        else:
-            prereq_last_ids.append(last_id)
     # Rows already carry dependencies[]: skip edges bd has, so an unchanged
     # plan makes no `bd dep add` call. A new endpoint has no row, so its edges
     # (and a deferred cross-plan edge whose prereq synced later) still apply.
@@ -3182,8 +3184,8 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
         for dep in row.get("dependencies") or []
         if isinstance(dep, dict) and dep.get("type") == "blocks"
     }
-    # gsd-beads-i7e7.77: an id bd confirmed absent (reported above) is no endpoint.
-    absent = {issue_id for _, issue_id in divergences}
+    # gsd-beads-i7e7.77: an id bd confirmed absent is no endpoint.
+    absent = {issue_id for _, issue_id in divergences} | (set(prereq_checked) - known_rows.keys())
     apply_dependency_edges([
         e for e in derive_dependency_edges(task_ids, prereq_last_ids)
         if e not in present and absent.isdisjoint(e)
