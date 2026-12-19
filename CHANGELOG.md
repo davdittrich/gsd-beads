@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.14.0
+
+Plugin 1.13.0, capability 0.14.0.
+
+Released 2026-12-20.
+
+### Changed
+- **Requires gsd-core >= 1.25.0** (was 1.11.0). The `ship:pre` gate passes `"$GSD_GATE_PHASE_DIR"`, because gsd-core 1.25.0 rejects `${PHASE_NUMBER}`. An older gsd-core keeps the previously installed bundle. Closes #40.
+- The ship gate also reads a live `bd` count, so a stale `BEADS.md` no longer passes. Wave closes refresh `BEADS.md`.
+- The gate reads `beads.ship_gate` in the phase's own scope (root, workstream or `GSD_PROJECT`). Every verb reads its config there too.
+- `ship-check`, the `ship:pre` step, only records bypasses. With the gate on it does nothing; the gate is what blocks.
+- `plan:post` always renders; `sync.py` skips a scope where beads is disabled.
+- Phase verbs take `<phase-dir | phase-number> [--ws NAME]` and ask gsd-core for the phase. An unresolved phase prints a skip line, and the ship gate blocks. `status` now requires the argument.
+- Plan lists, waves and SUMMARY pairing come from gsd-core. Nested `plans/` plans sync and close; a superseded plan never counts as complete.
+- Keys in a workstream or `GSD_PROJECT` scope carry the scope. A binding there to an unscoped key is refused; repair it by hand. Root keys are unchanged.
+- A task bound to a bead missing from `bd` counts as divergence and blocks. A completed task's bead that `bd` confirms deleted (cleanup, prune, gc) does not.
+- Every bead that is not `closed` counts as open, including pinned, custom-status, gate, infra and wisp beads. Close paths name a pinned bead and leave it.
+- Dependency edges to a bead ID that `bd` does not know are skipped.
+
+### Removed
+- The `PostToolUse` compatibility dispatcher and the `lifecycle-dispatch` verb. gsd-core dispatches every step natively, with the phase. Closes #5.
+
+### Fixed
+- `beads-recall` accepts a phase number.
+- Phases in different scopes, and slugged plans with the same number, no longer adopt or close each other's issues.
+- `depends_on` accepts the short forms gsd-core accepts.
+- `ship:pre` steps run when `BEADS.md` is absent.
+- `gsd-tools` is found where gsd-core finds it, including a project-local install.
+
 ## 0.13.0
 
 Plugin 1.12.0, capability 0.13.0.
