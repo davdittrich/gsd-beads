@@ -102,7 +102,7 @@ jobs:
           CLAUDE_CONFIG_DIR: ${{ env.CODEX_HOME }}
         run: |
           set -euo pipefail
-          python3 -m unittest discover -s tests -t tests 2>&1 | tee "$RUNNER_TEMP/unittest.log"
+          python3 tests/run.py 2>&1 | tee "$RUNNER_TEMP/unittest.log"
           # CI must prove what it claims: a skipped test is a silent hole.
           if grep -Eq '^(OK|FAILED) \(.*(skipped|expected failures)=' "$RUNNER_TEMP/unittest.log"; then
             echo "::error::unittest reported skipped tests in CI" >&2

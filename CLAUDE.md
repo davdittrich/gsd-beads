@@ -7,13 +7,13 @@ A gsd-core capability (`beads`) that makes `bd` the source of truth for plan-tas
 Python 3 stdlib only; no build step. Run each suite with a throwaway `HOME`: tests resolve `${GSD_HOME:-$HOME}/.gsd`, and a real install there changes the outcome.
 
 ```bash
-HOME=$(mktemp -d) python3 -I -m pytest tests -q -p no:cacheprovider   # CI runs `python3 -m unittest discover -s tests -t tests`
+HOME=$(mktemp -d) python3 tests/run.py   # unittest classes in parallel processes, as CI runs it
 HOME=$(mktemp -d) bash tests/test-session-start.sh
 HOME=$(mktemp -d) bash tests/test-prime-skill-ids.sh
 HOME=$(mktemp -d) TMPDIR=/dev/shm bash tests/test-capability-auto-install.sh
 ```
 
-Every phase verb asks gsd-core (`gsd-tools.cjs`), so the Python suites need gsd-core 1.25.0 installed and `CLAUDE_CONFIG_DIR` pointing at its config dir (CI: `.github/workflows/ci.yml`); without it the verb tests fail.
+Every phase verb asks gsd-core (`gsd-tools.cjs`), so the Python suites need gsd-core 1.25.0 installed where gsd-core's own workflows find it, for example `CLAUDE_CONFIG_DIR` or `CODEX_HOME` (CI: `.github/workflows/ci.yml`); without it the verb tests fail.
 
 `test-capability-auto-install.sh` case24 needs a gsd-core source checkout at `$GSD_CORE_REPO` (default `../gsd-core`, a git clone; CI uses `.ci/gsd-core`) and stops the script there without one; cases 1-23 are hermetic.
 
