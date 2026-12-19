@@ -7753,6 +7753,8 @@ class TestBeadsCloseSteps(unittest.TestCase):
         row = next(l for l in prime.splitlines()
                    if l.startswith("| `verify:post` | `gsd-beads-status`"))
         self.assertIn("Regenerates `BEADS.md` only (closes nothing)", row)
+        self.assertIn("Both `verify:post` hooks declare `produces: []`, so `--after-fingerprint` never skips "
+                      "them, although the status hook still rewrites `BEADS.md`.", prime)
 
 
 class TestRetiredVerbs(unittest.TestCase):
