@@ -185,10 +185,15 @@ A root phase dir does not resolve while gsd-core's active-workstream pointer nam
 whether you run a verb by hand or the pointer is set during a ship. The verb skips and the ship
 gate blocks; clear the pointer or pass the workstream dir.
 
+In a workstream or `GSD_PROJECT` scope, a binding to an issue whose `gsd-key:` label lacks the
+scope prefix (written before scoped keys) is refused: nothing is written through it, so repair
+the binding by hand. Unkeyed issues still pass.
+
 When disabled, every lifecycle step no-ops rather than fails, since all eight steps are declared
 `onError: skip`. Skills print a notice. When gsd-core cannot answer (gsd-tools not found, or a
 malformed `config.json`), each verb prints one skip line and changes nothing, and the ship gate
-blocks.
+blocks. For a gsd-core installed at a custom `--config-dir`, set `CLAUDE_CONFIG_DIR` or
+`RUNTIME_DIR` to that directory, or put its `gsd_run` on `PATH`.
 
 At `ship:pre` the gate passes only when `BEADS.md` and a read-only live `bd` count are both zero.
 A wave close and `verify:post` regenerate the file; a gate failure prints the command that
