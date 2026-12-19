@@ -181,6 +181,10 @@ workstream or `GSD_PROJECT`), so a scoped `config.json` inherits the root's othe
 the wrong type counts as the default: the string `"false"` does not disable beads. The capability
 is disabled only when `beads.enabled` is the boolean `false`.
 
+A root phase dir does not resolve while gsd-core's active-workstream pointer names a workstream,
+whether you run a verb by hand or the pointer is set during a ship. The verb skips and the ship
+gate blocks; clear the pointer or pass the workstream dir.
+
 When disabled, every lifecycle step no-ops rather than fails, since all eight steps are declared
 `onError: skip`. Skills print a notice. When gsd-core cannot answer (gsd-tools not found, or a
 malformed `config.json`), each verb prints one skip line and changes nothing, and the ship gate

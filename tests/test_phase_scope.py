@@ -153,6 +153,19 @@ class TestPhaseScope(unittest.TestCase):
             self.run_main("status")
         self.assertEqual(cm.exception.code, 2)
 
+    def test_root_dir_under_active_pointer_fails_closed(self):
+        # Documented limit: gsd-core has no root override for its stored pointer.
+        root = self.phase("phases/03-x")
+        self.phase("workstreams/w1/phases/03-y")
+        self.write("active-workstream", "w1")
+        for verb, expected in (("status", 0), ("ship-gate", 1)):
+            err = io.StringIO()  # ship-gate reports on stderr
+            with contextlib.redirect_stderr(err):
+                rc, out = self.run_main(verb, str(root))
+            self.assertEqual(rc, expected)
+            self.assertIn("does not round-trip", out + err.getvalue())
+        self.assertEqual(list(root.iterdir()), [])
+
     def test_project_code_dir_resolves(self):
         self.write("config.json", json.dumps({"project_code": "CK"}))
         phase = self.phase("phases/CK-04-four")
