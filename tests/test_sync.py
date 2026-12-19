@@ -364,7 +364,7 @@ class TestDecimalPhase(unittest.TestCase):
 
     def _run_plan_pre_fixture(self, phase_dir_name, current_phase, header_num, plan_filename):
         """Build a real `.planning/` tree plus a real bd db in a tempdir,
-        run `sync.py lifecycle-dispatch plan:pre`, and return the (matched,
+        run `sync.py beads-recall <phase dir>`, and return the (matched,
         unscoped) counts parsed from stdout. `header_num` is the bare phase
         number as it appears in the ROADMAP.md header text (e.g. `"1.5"` or
         `"1"`)."""
@@ -407,7 +407,7 @@ class TestDecimalPhase(unittest.TestCase):
             self.assertEqual(created.returncode, 0, created.stderr)
 
             result = subprocess.run(
-                [sys.executable, str(Path(sync.__file__)), "lifecycle-dispatch", "plan:pre"],
+                [sys.executable, str(Path(sync.__file__)), "beads-recall", str(phase_dir)],
                 cwd=tmp_path,
                 capture_output=True,
                 text=True,
@@ -609,7 +609,7 @@ class TestDecimalPhase(unittest.TestCase):
 
             def _run_once():
                 result = subprocess.run(
-                    [sys.executable, str(Path(sync.__file__)), "lifecycle-dispatch", "plan:pre"],
+                    [sys.executable, str(Path(sync.__file__)), "beads-recall", str(phase_dir)],
                     cwd=tmp_path, capture_output=True, text=True, timeout=30,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -2519,17 +2519,15 @@ class TestTaskContentResolverManifest(unittest.TestCase):
             with self.subTest(plugin=entry["name"]):
                 self.assertRegex(entry["source"].get("sha", ""), r"\A[0-9a-f]{40}\Z")
 
-    def test_manual_dispatch_docs_use_resolver_not_cwd_relative_script(self):
+    def test_docs_never_run_a_cwd_relative_script(self):
         # GH#20 / kilo.25: a cwd-relative `python3 .gsd/.../sync.py` runs
         # whatever sync.py the current repository ships -- the exact
-        # hostile-repo path kilo.23 closed in the hook and skill fences.
+        # hostile-repo path kilo.23 closed in the skill fences.
         root = self.CAPABILITY_PATH.parent
         for relative in ("README.md", ".agents/skills/beads/PRIME.md"):
             with self.subTest(doc=relative):
                 text = (root / relative).read_text(encoding="utf-8")
                 self.assertNotIn("python3 .gsd/capabilities/beads/scripts/sync.py", text)
-                self.assertIn('python3 -I "$SYNC_PY" lifecycle-dispatch', text)
-                self.assertIn("gsd-beads-sync", text)
 
     def test_docs_state_plan_completion_as_allowlist(self):
         # sync.py completes a plan only for top-level status `complete` or absent;
@@ -2541,50 +2539,6 @@ class TestTaskContentResolverManifest(unittest.TestCase):
                 self.assertIn("`status` is `complete` or absent", text)
                 self.assertNotIn("neither `halted` nor `blocked`", text)
                 self.assertNotIn("is not `halted` or `blocked`", text)
-
-    def test_prime_matches_readme_dispatch_ownership(self):
-        root = self.CAPABILITY_PATH.parent
-        readme = (root / "README.md").read_text(encoding="utf-8")
-        prime = (
-            root / ".agents/skills/beads/PRIME.md"
-        ).read_text(encoding="utf-8")
-        lifecycle_hook = (
-            root / "hooks/lifecycle-dispatch.sh"
-        ).read_text(encoding="utf-8")
-        for document in (readme, prime):
-            prose = " ".join(document.split())
-            self.assertIn(
-                "gsd-core dispatches `plan:post` and `verify:post` steps natively",
-                prose,
-            )
-            self.assertIn(
-                "`plan:pre`, `execute:wave:pre`, and `execute:wave:post`",
-                prose,
-            )
-            self.assertIn("`ship:pre`", prose)
-        self.assertIn(
-            "On a runtime without `PostToolUse`, `plan:post` and `verify:post` "
-            "still dispatch natively",
-            " ".join(prime.split()),
-        )
-        readme_prose = " ".join(readme.split())
-        hook_prose = " ".join(lifecycle_hook.split())
-        self.assertIn(
-            "gsd-core dispatches `plan:post` and `verify:post` natively",
-            hook_prose,
-        )
-        self.assertIn(
-            "`plan:pre`, `execute:wave:pre`, and `execute:wave:post`",
-            hook_prose,
-        )
-        self.assertIn("`ship:pre`", hook_prose)
-        self.assertNotIn("Steps 1–3 run from a `PostToolUse` hook", readme_prose)
-        self.assertNotIn("Current gsd-core dispatches", readme_prose)
-        self.assertNotIn("Five of the six lifecycle points", readme_prose)
-        self.assertNotIn("gsd-core has no generic `kind: \"step\"` dispatch", readme_prose)
-        self.assertNotIn("gsd-core 1.10.0", hook_prose)
-        self.assertNotIn("reaches exactly one (`ship:pre`", hook_prose)
-        self.assertNotIn("At the other five", hook_prose)
 
 
 class TestCheckpointTaskDescription(unittest.TestCase):
@@ -6379,22 +6333,18 @@ class TestReconcileReport(unittest.TestCase):
             )
             self.assertEqual(sync._recalled_ids(phase_dir), ["old-1", "old-2"])
 
-    def test_bd_unavailable_each_verify_post_step_notes_its_own_notice_and_blocker(self):
+    def test_bd_unavailable_reconcile_notes_its_own_notice_and_blocker(self):
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = _write_wave_workspace(
                 Path(tmp), [("01-07", _regen_two_task_plan_text(), True)], with_state=True
             )
             out = io.StringIO()
             with mock.patch.object(sync, "bd_available", return_value=False), \
-                 mock.patch.object(sync, "regenerate_beads_md", side_effect=lambda d: sync._skip_bd_unavailable(Path(d), "regen")), \
-                 mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                 mock.patch.object(sync, "find_project_root", return_value=Path(tmp)), \
+                 _in_dir(tmp), \
                  contextlib.redirect_stdout(out):
-                sync.lifecycle_dispatch("verify:post", str(phase_dir))
+                sync.reconcile_report(str(phase_dir))
             state = (Path(tmp) / ".planning" / "STATE.md").read_text(encoding="utf-8")
-        # regenerate and reconcile each print the notice and note their own blocker.
-        self.assertEqual(out.getvalue().count(sync.NOTICE), 2)
-        self.assertEqual(state.count("regen skipped"), 1)
+        self.assertEqual(out.getvalue().count(sync.NOTICE), 1)
         self.assertEqual(state.count("reconcile skipped"), 1)
 
     def test_cli_boundary_returns_zero(self):
@@ -6403,36 +6353,6 @@ class TestReconcileReport(unittest.TestCase):
              contextlib.redirect_stdout(io.StringIO()):
             phase_dir = _write_wave_workspace(Path(tmp), [], with_state=True)
             self.assertEqual(sync.main(["reconcile-report", str(phase_dir)]), 0)
-
-    def test_verify_post_dispatch_prints_regenerate_before_reconcile(self):
-        def fake(argv, **kwargs):
-            if argv[:3] == ["bd", "list", "--json"]:
-                return _completed(0, stdout="[]\n")
-            if argv[:3] == ["bd", "list", "--id"]:
-                return _completed(0, stdout=json.dumps([{"id": "old-1", "title": "Old", "status": "open"}]))
-            return _completed(1, stderr=f"unexpected: {argv}")
-
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        recall = "---\nrecall_status: ok\n---\n\n| Issue | Title |\n|---|---|\n| old-1 | Old |\n"
-        out = io.StringIO()
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=plan)
-            (phase_dir / "07-BEADS-RECALL.md").write_text(recall, encoding="utf-8")
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch("subprocess.run", side_effect=fake), \
-                     mock.patch("shutil.which", return_value="/usr/bin/bd"), \
-                     mock.patch.object(sync, "_bd_version_ok", return_value=True), \
-                     mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     contextlib.redirect_stdout(out):
-                    rc = sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(rc, 0)
-        text = out.getvalue()
-        self.assertLess(text.index("no epic yet"), text.index("Reconcile before completing"))
-        self.assertIn("old-1", text)
 
     OPEN_EPIC = [{"id": "regen-epic.9", "title": "Stray", "status": "open"}]
 
@@ -8552,38 +8472,9 @@ class TestMilestoneEpic(unittest.TestCase):
                 self.assertEqual(after, before)
 
 
-def _lifecycle_workspace(tmp_path, *, current_phase="07", enabled=None, plan_text=None):
-    """gh-2: lay out the minimum tree `lifecycle_dispatch` resolves against --
-    a `.planning/` root (find_project_root), a STATE.md carrying
-    `current_phase` (_resolve_default_phase_dir), and a matching
-    `.planning/phases/NN-*` directory. `enabled` writes a config.json with
-    that `beads.enabled` value; None writes no config.json at all, which is
-    the shipped-default case. Returns the phase directory."""
-    planning_dir = tmp_path / ".planning"
-    phase_dir = planning_dir / "phases" / f"{current_phase}-demo"
-    phase_dir.mkdir(parents=True)
-    (planning_dir / "STATE.md").write_text(
-        f"---\ncurrent_phase: {current_phase}\n---\n\n"
-        "## Accumulated Context\n\n### Blockers/Concerns\n\nNone yet.\n",
-        encoding="utf-8",
-    )
-    (planning_dir / "ROADMAP.md").write_text(
-        f"### Phase {int(current_phase)}: Demo\nGoal.\n", encoding="utf-8"
-    )
-    if enabled is not None:
-        (planning_dir / "config.json").write_text(
-            json.dumps({"beads": {"enabled": enabled}}), encoding="utf-8"
-        )
-    if plan_text is not None:
-        (phase_dir / f"{current_phase}-01-PLAN.md").write_text(plan_text, encoding="utf-8")
-    return phase_dir
-
-
 class TestReadBeadsEnabled(unittest.TestCase):
-    """gh-2: lifecycle_dispatch is entered from a harness hook, so it bypasses
-    both the SKILL.md Step 1 config gate and the capability registry that
-    evaluates each hook's `when: beads.enabled`. read_beads_enabled is the
-    replacement gate, and it must resolve to capability.json's shipped
+    """read_beads_enabled gates verbs the capability registry's
+    `when: beads.enabled` does not cover, and it must resolve to capability.json's shipped
     default (True) for every shape of missing or unusable config."""
 
     def _enabled_for(self, payload):
@@ -8644,7 +8535,7 @@ class TestClosePhaseEpic(unittest.TestCase):
                 json.dumps({"beads": {"epic_per": epic_per}}), encoding="utf-8"
             )
         self.addCleanup(setattr, sync, "_BD_CWD", None)
-        # phase arguments resolve against the cwd's project, like lifecycle-dispatch
+        # phase arguments resolve against the cwd's project
         prev = Path.cwd()
         os.chdir(tmp.name)
         self.addCleanup(os.chdir, prev)
@@ -8929,1037 +8820,12 @@ class TestClosePhaseEpic(unittest.TestCase):
         avail.assert_not_called()
         self.assertEqual(out.getvalue(), "")
 
-    def test_verify_post_regenerates_beads_md_then_closes_epic(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                manager = mock.Mock()
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen, \
-                     mock.patch.object(sync, "close_phase_epic", return_value=0) as close:
-                    manager.attach_mock(regen, "regen")
-                    manager.attach_mock(close, "close")
-                    exit_code = sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(
-            manager.mock_calls, [mock.call.regen(str(phase_dir)), mock.call.close(str(phase_dir))]
-        )
-
-    def test_verify_post_native_stand_down_calls_neither(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=1), \
-                     mock.patch.object(sync, "regenerate_beads_md") as regen, \
-                     mock.patch.object(sync, "close_phase_epic") as close, \
-                     contextlib.redirect_stderr(io.StringIO()):
-                    sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        regen.assert_not_called()
-        close.assert_not_called()
-
     def test_cli_close_phase_epic_subcommand_dispatches(self):
         _, phase_dir = self._ws()
         with mock.patch.object(sync, "close_phase_epic", return_value=0) as close, \
              contextlib.redirect_stdout(io.StringIO()):
             sync.main(["close-phase-epic", str(phase_dir)])
         close.assert_called_once_with(str(phase_dir))
-
-
-class TestLifecycleDispatchRouting(unittest.TestCase):
-    """gh-2: each of the five points gsd-core fails to dispatch routes onto the
-    verb that point declares, with the phase directory resolved from STATE.md.
-    Spies on the verbs (CLAUDE.md audit rule); the contract test for what
-    plan:post actually produces is TestLifecycleDispatchEndToEnd below."""
-
-    @contextlib.contextmanager
-    def _in_workspace(self, **workspace):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), **workspace)
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0):
-                    yield phase_dir
-            finally:
-                os.chdir(prev)
-
-    def test_plan_pre_runs_recall_then_sync_mode_diagnostic(self):
-        """The sync-mode diagnostic runs after recall at plan:pre."""
-        with self._in_workspace() as phase_dir:
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0) as sm:
-                exit_code = sync.lifecycle_dispatch("plan:pre")
-        self.assertEqual(exit_code, 0)
-        recall.assert_called_once_with(str(phase_dir))
-        sm.assert_called_once()
-
-    def test_explicit_phase_dir_overrides_state_current_phase(self):
-        """A caller planning a non-current phase must be able to name it.
-
-        STATE.md remains authoritative only for the no-argument fallback; an
-        explicit phase directory is the lifecycle call's task-local authority.
-        """
-        with self._in_workspace() as state_phase_dir:
-            requested_phase_dir = state_phase_dir.parent / "08-requested"
-            requested_phase_dir.mkdir()
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                exit_code = sync.lifecycle_dispatch(
-                    "plan:pre", str(requested_phase_dir)
-                )
-        self.assertEqual(exit_code, 0)
-        recall.assert_called_once_with(str(requested_phase_dir))
-
-    def test_explicit_phase_token_resolves_like_state_prefix_match(self):
-        """A bare phase token ("8", not a directory name) resolves the same
-        way STATE.md's current_phase does: zero-padded prefix match against
-        .planning/phases/NN-*."""
-        with self._in_workspace() as state_phase_dir:
-            requested_phase_dir = state_phase_dir.parent / "08-requested"
-            requested_phase_dir.mkdir()
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                for token in ("8", "08"):
-                    with self.subTest(token=token):
-                        exit_code = sync.lifecycle_dispatch("plan:pre", token)
-                        self.assertEqual(exit_code, 0)
-        self.assertEqual(
-            recall.call_args_list,
-            [mock.call(str(requested_phase_dir))] * 2,
-        )
-
-    def test_explicit_phase_dir_rejects_phases_root_itself(self):
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall:
-                exit_code = sync.lifecycle_dispatch("plan:pre", str(phases_root))
-        self.assertEqual(exit_code, 0)
-        recall.assert_not_called()
-
-    def test_explicit_phase_dir_non_string_fails_open(self):
-        with self._in_workspace():
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall:
-                exit_code = sync.lifecycle_dispatch("plan:pre", 8)
-        self.assertEqual(exit_code, 0)
-        recall.assert_not_called()
-
-    def test_explicit_phase_dir_rejects_escape_without_dispatch(self):
-        with self._in_workspace() as state_phase_dir:
-            escaped_dir = state_phase_dir.parents[2]
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall:
-                exit_code = sync.lifecycle_dispatch("plan:pre", str(escaped_dir))
-        self.assertEqual(exit_code, 0)
-        recall.assert_not_called()
-
-    def test_explicit_phase_dir_rejects_nonexistent_and_symlink_escape(self):
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            outside = phases_root.parents[1]
-            escaped_link = phases_root / "08-escaped-link"
-            escaped_link.symlink_to(outside, target_is_directory=True)
-            invalid = (
-                phases_root / "08-missing",
-                escaped_link,
-                phases_root / "08-requested" / ".." / ".." / "etc",
-            )
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall:
-                for phase_dir in invalid:
-                    with self.subTest(phase_dir=phase_dir):
-                        exit_code = sync.lifecycle_dispatch("plan:pre", str(phase_dir))
-                        self.assertEqual(exit_code, 0)
-        recall.assert_not_called()
-
-    def test_explicit_bare_token_matching_a_symlink_escape_is_rejected(self):
-        """The literal name of a symlinked phase dir is refused; its bare token
-        must be refused too, or the two spellings of one directory disagree."""
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            (phases_root / "04-esc").symlink_to(phases_root.parents[1], target_is_directory=True)
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                for token in ("04", "4", "04-esc"):
-                    with self.subTest(token=token):
-                        self.assertEqual(sync.lifecycle_dispatch("plan:pre", token), 0)
-            recall.assert_not_called()
-
-    def test_explicit_phase_alias_symlink_inside_phases_root_is_rejected(self):
-        """A symlinked child that points at another phase under the same root
-        still resolves to a direct child, so it would dispatch phase 08's
-        request to phase 07. Reject the link itself, whichever way it is spelled."""
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            target = phases_root / "07-demo"
-            target.mkdir(exist_ok=True)
-            (phases_root / "08-alias").symlink_to(target, target_is_directory=True)
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                for arg in ("08", "8", "08-alias", str(phases_root / "08-alias")):
-                    with self.subTest(arg=arg):
-                        self.assertEqual(sync.lifecycle_dispatch("plan:pre", arg), 0)
-            recall.assert_not_called()
-
-    def test_set_bd_root_survives_runtime_error_from_path_resolution(self):
-        """Python before 3.13 raises RuntimeError on a symlink loop; the
-        lifecycle verb's contract is exit 0, so pinning bd must not escape."""
-        prev = sync._BD_CWD
-        try:
-            with mock.patch.object(sync, "phase_project_root", side_effect=RuntimeError("Symlink loop")):
-                sync._set_bd_root("any/phase")
-            self.assertIsNone(sync._BD_CWD)
-        finally:
-            sync._BD_CWD = prev
-
-    def test_explicit_phase_never_resolves_the_state_default(self):
-        with self._in_workspace() as state_phase_dir:
-            requested = state_phase_dir.parent / "08-requested"
-            requested.mkdir()
-            with mock.patch.object(sync, "_resolve_default_phase_dir",
-                                   side_effect=AssertionError("default resolved")), \
-                 mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                self.assertEqual(sync.lifecycle_dispatch("plan:pre", str(requested)), 0)
-            recall.assert_called_once_with(str(requested))
-
-    def test_explicit_phase_dir_rejects_symlinked_phases_root(self):
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            with tempfile.TemporaryDirectory() as outside:
-                (Path(outside) / "08-x").mkdir()
-                shutil.rmtree(phases_root)
-                phases_root.symlink_to(outside, target_is_directory=True)
-                with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                     mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                    for arg in ("08-x", "8", str(phases_root / "08-x")):
-                        with self.subTest(arg=arg):
-                            self.assertEqual(sync.lifecycle_dispatch("plan:pre", arg), 0)
-                recall.assert_not_called()
-
-    def test_explicit_token_matches_the_whole_prefix_not_a_longer_one(self):
-        with self._in_workspace() as state_phase_dir:
-            phases_root = state_phase_dir.parent
-            for name in ("01-a", "10-x", "02.1-dec", "02-b"):
-                (phases_root / name).mkdir()
-            expected = {"1": "01-a", "10": "10-x", "2": "02-b", "2.1": "02.1-dec", "02.1": "02.1-dec"}
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                for token, name in expected.items():
-                    with self.subTest(token=token):
-                        recall.reset_mock()
-                        self.assertEqual(sync.lifecycle_dispatch("plan:pre", token), 0)
-                        recall.assert_called_once_with(str(phases_root / name))
-
-    def test_explicit_relative_and_absolute_phase_dirs_resolve_identically(self):
-        with self._in_workspace() as state_phase_dir:
-            requested_phase_dir = state_phase_dir.parent / "08-requested"
-            requested_phase_dir.mkdir()
-            relative = requested_phase_dir.relative_to(state_phase_dir.parents[2])
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0):
-                for phase_dir in (str(relative), str(requested_phase_dir)):
-                    with self.subTest(phase_dir=phase_dir):
-                        self.assertEqual(sync.lifecycle_dispatch("plan:pre", phase_dir), 0)
-        self.assertEqual(
-            recall.call_args_list,
-            [mock.call(str(requested_phase_dir)), mock.call(str(requested_phase_dir))],
-        )
-
-    def test_explicit_phase_dir_routes_every_point_to_requested_phase(self):
-        plan = '---\nphase: 08-requested\n---\n<task type="auto"><name>t</name></task>\n'
-        with self._in_workspace() as state_phase_dir:
-            requested_phase_dir = state_phase_dir.parent / "08-requested"
-            requested_phase_dir.mkdir()
-            requested_plan = requested_phase_dir / "08-01-PLAN.md"
-            requested_plan.write_text(plan, encoding="utf-8")
-            with mock.patch.object(sync, "beads_recall", return_value=0) as recall, \
-                 mock.patch.object(sync, "check_sync_mode_value", return_value=0), \
-                 mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                 mock.patch.object(sync, "create_issues", return_value=0) as create, \
-                 mock.patch.object(sync, "render_wave_status_block", return_value=0) as render, \
-                 mock.patch.object(sync, "reconcile_stale_closed", return_value=0) as reconcile, \
-                 mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regenerate:
-                for point in sync.LIFECYCLE_DISPATCH_POINTS:
-                    with self.subTest(point=point):
-                        self.assertEqual(
-                            sync.lifecycle_dispatch(point, str(requested_phase_dir)), 0
-                        )
-        recall.assert_called_once_with(str(requested_phase_dir))
-        create.assert_called_once_with(str(requested_plan), allow_strip=False)
-        render.assert_called_once_with(str(requested_phase_dir), ["08-01"])
-        reconcile.assert_called_once_with(str(requested_phase_dir))
-        regenerate.assert_called_once_with(str(requested_phase_dir))
-
-    def test_lifecycle_dispatch_cli_accepts_explicit_phase_dir(self):
-        with mock.patch.object(sync, "lifecycle_dispatch", return_value=0) as dispatch:
-            exit_code = sync.main(
-                ["lifecycle-dispatch", "plan:pre", "/project/.planning/phases/08-demo"]
-            )
-        self.assertEqual(exit_code, 0)
-        dispatch.assert_called_once_with(
-            "plan:pre", "/project/.planning/phases/08-demo"
-        )
-
-    def test_lifecycle_dispatch_cli_omitted_phase_dir_defaults_to_none(self):
-        with mock.patch.object(sync, "lifecycle_dispatch", return_value=0) as dispatch:
-            exit_code = sync.main(["lifecycle-dispatch", "plan:pre"])
-        self.assertEqual(exit_code, 0)
-        dispatch.assert_called_once_with("plan:pre", None)
-
-    def test_plan_post_syncs_every_plan_in_the_phase(self):
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with self._in_workspace(plan_text=plan) as phase_dir:
-            with mock.patch.object(sync, "create_issues", return_value=0) as create:
-                exit_code = sync.lifecycle_dispatch("plan:post")
-        self.assertEqual(exit_code, 0)
-        create.assert_called_once_with(
-            str(phase_dir / "07-01-PLAN.md"), allow_strip=False
-        )
-
-    def test_wave_pre_renders_a_phase_wide_status_block(self):
-        """The render-hooks call carries no wave plan-id list, so the block
-        spans every plan in the phase -- a superset of the wave's, never a
-        subset, so no ticket pointer is lost from an executor brief."""
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with self._in_workspace(plan_text=plan) as phase_dir:
-            with mock.patch.object(sync, "render_wave_status_block", return_value=0) as render:
-                exit_code = sync.lifecycle_dispatch("execute:wave:pre")
-        self.assertEqual(exit_code, 0)
-        render.assert_called_once_with(str(phase_dir), ["07-01"])
-
-    def test_wave_post_uses_the_phase_wide_reconcile_backstop(self):
-        """Not close_wave: that needs the wave's plan ids, which the
-        render-hooks call does not carry. reconcile_stale_closed is idempotent
-        and phase-wide (D-08)."""
-        with self._in_workspace() as phase_dir:
-            with mock.patch.object(sync, "reconcile_stale_closed", return_value=0) as rec, \
-                 mock.patch.object(sync, "close_wave", return_value=0) as close:
-                exit_code = sync.lifecycle_dispatch("execute:wave:post")
-        self.assertEqual(exit_code, 0)
-        rec.assert_called_once_with(str(phase_dir))
-        close.assert_not_called()
-
-    def test_verify_post_regenerates_beads_md(self):
-        with self._in_workspace() as phase_dir:
-            with mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen:
-                exit_code = sync.lifecycle_dispatch("verify:post")
-        self.assertEqual(exit_code, 0)
-        regen.assert_called_once_with(str(phase_dir))
-
-    def test_verify_post_dispatch_keeps_regenerate_output_when_reconcile_raises(self):
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with self._in_workspace(plan_text=plan) as phase_dir:
-            with mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen, \
-                 mock.patch.object(sync, "bd_available", return_value=False), \
-                 mock.patch.object(sync, "reconcile_report", side_effect=RuntimeError("x")) as rep:
-                rc = sync.lifecycle_dispatch("verify:post")
-        self.assertEqual(rc, 0)
-        regen.assert_called_once_with(str(phase_dir))
-        rep.assert_called_once_with(str(phase_dir))
-
-    def test_plan_post_never_strips_task_bodies(self):
-        """gh-2 regression. `strip_task_bodies` moves the ONLY copy of a task's
-        content out of PLAN.md and into a bd database the project may be
-        gitignoring. The hook's trigger is a substring of a shell command, so a
-        spurious fire is always possible; creating an issue by mistake is
-        recoverable, deleting prose is not. A hook-driven dispatch must
-        therefore never authorize the strip, whatever the sync mode says."""
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with self._in_workspace(plan_text=plan) as phase_dir:
-            with mock.patch.object(sync, "create_issues", return_value=0) as create:
-                sync.lifecycle_dispatch("plan:post")
-        self.assertEqual(create.call_args.kwargs.get("allow_strip"), False)
-
-
-class TestLifecycleDispatchFailOpen(unittest.TestCase):
-    """gh-2: every hook this verb serves declares `onError: "skip"`, and this is
-    the call site that has to honour it. Nothing below may return non-zero or
-    raise, and none of it may dispatch a verb."""
-
-    def _assert_no_dispatch(self, point, tmp):
-        prev = Path.cwd()
-        os.chdir(tmp)
-        try:
-            with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                 mock.patch.object(sync, "beads_recall") as recall, \
-                 mock.patch.object(sync, "create_issues") as create, \
-                 mock.patch.object(sync, "render_wave_status_block") as render, \
-                 mock.patch.object(sync, "reconcile_stale_closed") as rec, \
-                 mock.patch.object(sync, "regenerate_beads_md") as regen:
-                captured, errs = io.StringIO(), io.StringIO()
-                with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(errs):
-                    exit_code = sync.lifecycle_dispatch(point)
-        finally:
-            os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        for spy in (recall, create, render, rec, regen):
-            spy.assert_not_called()
-        return captured.getvalue(), errs.getvalue()
-
-    def test_unknown_point_is_a_silent_no_op(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            out, err = self._assert_no_dispatch("nonsense:point", tmp)
-        self.assertEqual(out, "")
-        self.assertEqual(err, "")
-
-    def test_ship_pre_is_not_dispatched_here(self):
-        """gsd-core 1.18.0+ dispatches ship:pre natively;
-        dispatching it here too would double-record a ship_override."""
-        self.assertNotIn("ship:pre", sync.LIFECYCLE_DISPATCH_POINTS)
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            self._assert_no_dispatch("ship:pre", tmp)
-
-    def test_no_planning_directory_is_a_silent_no_op(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            out, err = self._assert_no_dispatch("plan:post", tmp)
-        self.assertEqual(out, "")
-        self.assertEqual(err, "")
-
-    def test_beads_disabled_project_dispatches_nothing(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp), enabled=False)
-            self._assert_no_dispatch("plan:post", tmp)
-
-    def test_unresolvable_phase_reports_on_stderr_not_stdout(self):
-        """A repository between milestones has no `.planning/phases/` at all, so
-        this fires on every render-hooks call in it. The hook promotes stdout
-        into Claude's context and leaves stderr in the debug log, so this notice
-        must never reach stdout."""
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".planning").mkdir()
-            out, err = self._assert_no_dispatch("verify:post", tmp)
-        self.assertEqual(out, "")
-        self.assertIn("no phase directory resolved", err)
-
-    def test_phase_with_no_plans_reports_on_stderr_not_stdout(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            out, err = self._assert_no_dispatch("plan:post", tmp)
-        self.assertEqual(out, "")
-        self.assertIn("no PLAN.md", err)
-
-    def test_a_raising_verb_degrades_to_one_line_not_a_traceback(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     mock.patch.object(
-                         sync, "regenerate_beads_md", side_effect=RuntimeError("bd exploded")
-                     ):
-                    captured = io.StringIO()
-                    with contextlib.redirect_stderr(captured):
-                        exit_code = sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        self.assertIn("bd exploded", captured.getvalue())
-
-
-class TestLifecycleDispatchEndToEnd(unittest.TestCase):
-    """gh-2 contract test: the reported symptom was `bd list` returning "No
-    issues found." after a full plan run. This asserts the observable cure --
-    dispatching plan:post over a real phase tree issues the bd creates and
-    writes beads_epic/<beads-id> back into every PLAN.md -- rather than
-    asserting that a function was called."""
-
-    @mock.patch("subprocess.run")
-    def test_plan_post_creates_issues_and_rewrites_every_plan(self, mock_run):
-        mock_run.side_effect = _make_bd_side_effect()
-        plan_text = (FIXTURES_DIR / "plan-single.md").read_text(encoding="utf-8")
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=plan_text)
-            second = phase_dir / "07-02-PLAN.md"
-            second.write_text(plan_text, encoding="utf-8")
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                captured = io.StringIO()
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     contextlib.redirect_stdout(captured):
-                    exit_code = sync.lifecycle_dispatch("plan:post")
-            finally:
-                os.chdir(prev)
-            first_text = (phase_dir / "07-01-PLAN.md").read_text(encoding="utf-8")
-            second_text = second.read_text(encoding="utf-8")
-
-        self.assertEqual(exit_code, 0)
-        # The exact absences the bug report named: no beads_epic, no <beads-id>.
-        self.assertIsNotNone(sync.BEADS_EPIC_RE.search(first_text))
-        self.assertIsNotNone(sync.BEADS_EPIC_RE.search(second_text))
-        self.assertIn("<beads-id>", first_text)
-        self.assertIn("<beads-id>", second_text)
-        task_creates = TestCreateIssues._create_argvs(mock_run.call_args_list, "task")
-        self.assertEqual(len(task_creates), 2)
-
-
-class TestLifecycleDispatchHook(unittest.TestCase):
-    """gh-2: hooks/lifecycle-dispatch.sh is the only thing that makes any of the
-    above reachable, so it is exercised against real PostToolUse payloads rather
-    than trusted."""
-
-    # tests/ -> beads/ -> capabilities/ -> .gsd/ -> beads-lifecycle/
-    PLUGIN_ROOT = Path(__file__).resolve().parents[1]
-    HOOK = PLUGIN_ROOT / "hooks" / "lifecycle-dispatch.sh"
-
-    def _run(self, command, cwd, claude_config_dir=None, claude_project_dir=None):
-        payload = json.dumps(
-            {
-                "hook_event_name": "PostToolUse",
-                "tool_name": "Bash",
-                "cwd": str(cwd),
-                "tool_input": {"command": command},
-            }
-        )
-        env = dict(os.environ)
-        # Pin resolution at this repo's own plugin tree and away from the real
-        # $HOME/.gsd, so the test never runs an unrelated installed bundle.
-        env["GSD_HOME"] = str(cwd)
-        env["CLAUDE_PLUGIN_ROOT"] = str(self.PLUGIN_ROOT)
-        if claude_config_dir is not None:
-            env["CLAUDE_CONFIG_DIR"] = str(claude_config_dir)
-        if claude_project_dir is not None:
-            env["CLAUDE_PROJECT_DIR"] = str(claude_project_dir)
-        else:
-            env.pop("CLAUDE_PROJECT_DIR", None)
-        return subprocess.run(
-            ["bash", str(self.HOOK)],
-            input=payload,
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=60,
-        )
-
-    def test_hook_file_exists_and_is_referenced_by_hooks_json(self):
-        self.assertTrue(self.HOOK.is_file(), f"missing hook script at {self.HOOK}")
-        hooks_json = json.loads(
-            (self.HOOK.parent / "hooks.json").read_text(encoding="utf-8")
-        )
-        post = hooks_json["hooks"]["PostToolUse"]
-        self.assertEqual(post[0]["matcher"], "Bash")
-        self.assertIn("lifecycle-dispatch.sh", post[0]["hooks"][0]["command"])
-
-    def test_payload_cwd_wins_over_a_differing_claude_project_dir(self):
-        """Review finding: PROJECT_DIR is set from the payload's own `cwd`
-        (the tool call's real cwd) before this env-var check ever runs;
-        CLAUDE_PROJECT_DIR must be a fallback for a missing/empty payload
-        cwd, never an override of a present one -- the whole point of
-        extracting the tool call's own cwd. A CLAUDE_PROJECT_DIR pointing at
-        a directory with no `.planning/` must not make the hook skip a real
-        gsd project the tool call actually ran in."""
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            _lifecycle_workspace(tmp_path)
-            unrelated_session_project = tmp_path / "unrelated-session-project"
-            unrelated_session_project.mkdir()
-            result = self._run(
-                "WAVE_PRE_HOOKS_JSON=$(gsd_run loop render-hooks execute:wave:pre --raw)",
-                tmp_path,
-                claude_project_dir=unrelated_session_project,
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
-        self.assertIn(
-            "execute:wave:pre", payload["hookSpecificOutput"]["additionalContext"]
-        )
-
-    def test_matching_command_emits_post_tool_use_additional_context(self):
-        """A PostToolUse hook's plain stdout on exit 0 never reaches Claude; only
-        hookSpecificOutput.additionalContext does. execute:wave:pre's
-        <beads_status> block exists solely to reach the orchestrator composing
-        the executor prompts, so this envelope is load-bearing, not cosmetic."""
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            result = self._run(
-                "WAVE_PRE_HOOKS_JSON=$(gsd_run loop render-hooks execute:wave:pre --raw)",
-                Path(tmp),
-            )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        payload = json.loads(result.stdout)
-        self.assertEqual(payload["hookSpecificOutput"]["hookEventName"], "PostToolUse")
-        self.assertIn(
-            "execute:wave:pre", payload["hookSpecificOutput"]["additionalContext"]
-        )
-
-    def test_commands_that_merely_mention_the_trigger_do_not_dispatch(self):
-        """gh-2 regression, and the reason the matcher is not a bare substring
-        test. Every command below fired the shipped v1.3.0 matcher; one `rg`
-        created bd issues and stripped the <task> bodies out of a PLAN.md.
-        They are all things an agent or a human really runs while working on
-        this very capability."""
-        innocent = [
-            "grep -rn render-hooks plan:post ~/.claude/gsd-core",
-            'grep -rn "render-hooks plan:post" ~/.claude/gsd-core',
-            'rg "render-hooks plan:post --raw" .',
-            "echo 'gsd-core calls render-hooks plan:post --raw here'",
-            'echo "gsd_run loop render-hooks plan:post --raw"',
-            "cat ~/.claude/gsd-core/workflows/plan-phase.md",
-            "sed -n '1348p' plan-phase.md  # PLAN_POST_HOOKS_JSON render-hooks plan:post",
-        ]
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            for command in innocent:
-                result = self._run(command, Path(tmp))
-                self.assertEqual(result.returncode, 0, command)
-                self.assertEqual(result.stdout, "", f"dispatched on: {command}")
-
-    def test_real_gsd_core_call_shapes_still_dispatch(self):
-        """The hook must recognize real call shapes, then let native dispatch win."""
-        real = [
-            "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)",
-            "gsd_run loop render-hooks plan:post --raw",
-            "H=$(gsd-tools loop render-hooks plan:post --raw)",
-            "H=$(node ~/.claude/gsd-core/bin/gsd-tools.cjs loop render-hooks plan:post --raw)",
-            "cd /tmp && gsd_run loop render-hooks plan:post --raw",
-        ]
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            _lifecycle_workspace(tmp_path, plan_text=plan)
-            config_dir = tmp_path / "claude"
-            workflow_dir = config_dir / "gsd-core" / "workflows"
-            workflow_dir.mkdir(parents=True)
-            (workflow_dir / "plan-phase.md").write_text(
-                "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)\n"
-                'For each active entry where `kind == "step"`: dispatch it.\n',
-                encoding="utf-8",
-            )
-            for command in real:
-                result = self._run(command, tmp_path, config_dir)
-                self.assertEqual(result.returncode, 0, command)
-                self.assertEqual(result.stdout, "", command)
-                self.assertIn(
-                    "native-step-dispatch probe (plan:post): detected",
-                    result.stderr,
-                    f"failed to recognize and stand down on: {command}",
-                )
-
-    def test_non_matching_command_produces_no_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            result = self._run("npm test", Path(tmp))
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
-
-    def test_ship_pre_render_hooks_call_is_not_matched(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            result = self._run(
-                "SHIP_PRE_HOOKS_JSON=$(gsd_run loop render-hooks ship:pre --raw)", Path(tmp)
-            )
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
-
-    def test_benign_skip_never_reaches_claude(self):
-        """A repository with no `.planning/phases/` would otherwise annotate
-        every single render-hooks call with a skip notice."""
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / ".planning").mkdir()
-            result = self._run("gsd_run loop render-hooks verify:post --raw", Path(tmp))
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
-
-    def test_directory_without_planning_is_ignored(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            result = self._run("gsd_run loop render-hooks plan:post --raw", Path(tmp))
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
-
-    def test_malformed_payload_does_not_crash_the_hook(self):
-        env = dict(os.environ)
-        env["CLAUDE_PLUGIN_ROOT"] = str(self.PLUGIN_ROOT)
-        result = subprocess.run(
-            ["bash", str(self.HOOK)],
-            input="not json at all",
-            capture_output=True,
-            text=True,
-            env=env,
-            timeout=60,
-        )
-        self.assertEqual(result.returncode, 0)
-        self.assertEqual(result.stdout, "")
-
-    def test_point_list_matches_sync_py_and_capability_json(self):
-        """The point list lives in three places -- capability.json's steps[],
-        sync.py's LIFECYCLE_DISPATCH_POINTS, and the hook's own allowlist. A
-        point added to one and missed in another is exactly the silent
-        no-dispatch this whole change exists to remove."""
-        hook_text = self.HOOK.read_text(encoding="utf-8")
-        for point in sync.LIFECYCLE_DISPATCH_POINTS:
-            self.assertIn(point, hook_text, f"{point} missing from the hook allowlist")
-        cap = json.loads(
-            (self.PLUGIN_ROOT / "capability.json").read_text(
-                encoding="utf-8"
-            )
-        )
-        declared = {step["point"] for step in cap["steps"]}
-        self.assertEqual(
-            declared - {"ship:pre"},
-            set(sync.LIFECYCLE_DISPATCH_POINTS),
-            "capability.json declares a step point lifecycle_dispatch does not handle",
-        )
-
-
-def _installed_workflow_path(filename):
-    return (
-        Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
-        / "gsd-core"
-        / "workflows"
-        / filename
-    )
-
-
-class TestNativeStepDispatchProbe(unittest.TestCase):
-    """17-02 Task 1 (D-05): check_native_step_dispatch is a read-only,
-    fail-open probe for gsd-core PR #3687's native `kind == "step"`
-    dispatch, region-scoped on the point's own `render-hooks <point> --raw`
-    anchor so it does not false-positive on either shipped 1.11.0 workflow
-    file."""
-
-    def _probe(self, point, text):
-        with tempfile.TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "workflow.md"
-            workflow_path.write_text(text, encoding="utf-8")
-            captured = io.StringIO()
-            with contextlib.redirect_stderr(captured):
-                exit_code = sync.check_native_step_dispatch(point, str(workflow_path))
-            return exit_code, captured.getvalue(), workflow_path
-
-    def test_unqualified_generic_step_arm_in_region_is_detected(self):
-        text = (
-            "## 13e. Post-Planning Gap Analysis (plan:post capability gate dispatch)\n\n"
-            "```bash\n"
-            "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)\n"
-            "```\n\n"
-            'For each active entry where `kind == "step"`: dispatch it.\n\n'
-            "## 14. Present Final Status\n"
-        )
-        exit_code, out, path = self._probe("plan:post", text)
-        self.assertEqual(exit_code, 1)
-        self.assertIn(str(path), out)
-
-    def test_shipped_1_11_0_plan_phase_shape_is_not_detected(self):
-        """Whole-file-grep false positive, pinned: three unqualified
-        `kind == "step"` mentions live OUTSIDE the plan:post region in the
-        real shipped file (the plan:pre generic contract, the auto-chain UI
-        branch, the intel step read); the region itself carries only a
-        `kind == "gate"` loop."""
-        text = (
-            '**Generic step hook dispatch contract:** For each active entry where '
-            '`kind == "step"`:\n\n'
-            'For each entry in `activeHooks` where `kind == "step"` and `ref.skill` '
-            "is set:\n\n"
-            'Read the active intel step hook where `kind == "step"` and '
-            '`capId == "intel"`.\n\n'
-            "## 13e. Post-Planning Gap Analysis (plan:post capability gate dispatch)\n\n"
-            "```bash\n"
-            "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)\n"
-            "```\n\n"
-            '**For each active entry where `kind == "gate"`** (process in array order).\n\n'
-            "## 14. Present Final Status\n"
-        )
-        exit_code, out, path = self._probe("plan:post", text)
-        self.assertEqual(exit_code, 0)
-        self.assertIn(str(path), out)
-
-    def test_shipped_1_11_0_verify_work_shape_is_not_detected(self):
-        """17-02 Task 2: the second false-positive source -- verify-work.md's
-        own verify:post region already carries a `kind == "step"` mention,
-        qualified to `ref.skill == "secure-phase"`. A naive whole-file scan
-        for the bare `kind == "step"` substring WOULD match here (the
-        qualifier lives on the same line but a naive scan ignores that) --
-        documenting the exact false positive region scoping prevents."""
-        text = (
-            "```bash\n"
-            "VERIFY_POST_HOOKS_JSON=$(gsd_run loop render-hooks verify:post --raw)\n"
-            "```\n\n"
-            "Resolve active step hooks from `VERIFY_POST_HOOKS_JSON` where "
-            '`kind == "step"` and `ref.skill == "secure-phase"`.\n'
-        )
-        naive_whole_file_match = bool(re.search(r'kind\s*==\s*"step"', text))
-        self.assertTrue(
-            naive_whole_file_match,
-            "fixture must reproduce the exact false-positive shape",
-        )
-
-        exit_code, out, path = self._probe("verify:post", text)
-        self.assertEqual(exit_code, 0)
-        self.assertIn(str(path), out)
-
-    def test_missing_file_is_not_detected_and_names_the_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            missing_path = Path(tmp) / "does-not-exist.md"
-            captured = io.StringIO()
-            with contextlib.redirect_stderr(captured):
-                exit_code = sync.check_native_step_dispatch("plan:post", str(missing_path))
-        self.assertEqual(exit_code, 0)
-        self.assertIn(str(missing_path), captured.getvalue())
-
-    def test_unreadable_file_is_not_detected_and_names_the_path(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            workflow_path = Path(tmp) / "workflow.md"
-            workflow_path.write_bytes(b"\xff\xfe not valid utf-8")
-            captured = io.StringIO()
-            with contextlib.redirect_stderr(captured):
-                exit_code = sync.check_native_step_dispatch("plan:post", str(workflow_path))
-        self.assertEqual(exit_code, 0)
-        self.assertIn(str(workflow_path), captured.getvalue())
-
-    def test_region_ends_at_heading_before_a_later_step_arm_is_not_detected(self):
-        """Failing to find the arm because it lives past the region boundary
-        must not be a failure to dispatch."""
-        text = (
-            "## 13e. Post-Planning Gap Analysis (plan:post capability gate dispatch)\n\n"
-            "```bash\n"
-            "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)\n"
-            "```\n\n"
-            "Only gate content in this region, no step arm here.\n\n"
-            "## 14. Present Final Status\n\n"
-            'For each entry where `kind == "step"`: this arm is out of region.\n'
-        )
-        exit_code, _, _ = self._probe("plan:post", text)
-        self.assertEqual(exit_code, 0)
-
-    def test_anchor_with_flags_between_point_and_raw_is_detected(self):
-        # gsd-core 1.16 writes `render-hooks verify:post --after-fingerprint
-        # "$PHASE_DIR" --raw`; a literal `render-hooks <point> --raw` anchor
-        # missed it and failed open into double dispatch.
-        text = (
-            "```bash\n"
-            'HOOKS=$(gsd_run loop render-hooks verify:post --after-fingerprint "$PHASE_DIR" --raw)\n'
-            "```\n\n"
-            '**Generic step dispatch:** dispatch every `kind == "step"` hook.\n'
-        )
-        exit_code, _, _ = self._probe("verify:post", text)
-        self.assertEqual(exit_code, 1)
-
-    def test_unmapped_point_is_not_detected_without_reading_any_file(self):
-        exit_code = sync.check_native_step_dispatch("execute:wave:pre", "/nonexistent/x.md")
-        self.assertEqual(exit_code, 0)
-
-    def test_no_anchor_in_file_is_not_detected(self):
-        text = "## Some Heading\n\nNo render-hooks call anywhere in this fixture.\n"
-        exit_code, _, _ = self._probe("plan:post", text)
-        self.assertEqual(exit_code, 0)
-
-    def test_generic_step_arm_inside_fenced_doc_example_in_region_is_not_a_false_positive(self):
-        # gsd-beads-u67.13: a kind=="step" line inside a FENCED documentation
-        # example within the region must not be mistaken for a live arm --
-        # only in_fence is toggled correctly across the fence boundaries
-        # would this line be excluded from detection.
-        text = (
-            "## 13e. Post-Planning Gap Analysis (plan:post capability gate dispatch)\n\n"
-            "```bash\n"
-            "PLAN_POST_HOOKS_JSON=$(gsd_run loop render-hooks plan:post --raw)\n"
-            "```\n\n"
-            "Example dispatch shape shown for documentation purposes only:\n\n"
-            "```yaml\n"
-            'kind == "step"\n'
-            "```\n\n"
-            "## 14. Present Final Status\n"
-        )
-        exit_code, out, path = self._probe("plan:post", text)
-        self.assertEqual(
-            exit_code,
-            0,
-            'a kind == "step" line inside a fenced doc example must not '
-            "false-positive as a live dispatch arm",
-        )
-
-
-class TestNativeStepDispatchProbeAgainstInstalledTree(unittest.TestCase):
-    """The probe must classify the current installed workflow tree."""
-
-    def test_plan_post_detected_on_installed_tree(self):
-        workflow_path = _installed_workflow_path("plan-phase.md")
-        if not workflow_path.exists():
-            self.skipTest(f"{workflow_path} not installed")
-        captured = io.StringIO()
-        with contextlib.redirect_stderr(captured):
-            exit_code = sync.check_native_step_dispatch("plan:post")
-        self.assertEqual(exit_code, 1)
-        self.assertIn(str(workflow_path), captured.getvalue())
-        self.assertIn("detected", captured.getvalue())
-
-    def test_verify_post_detected_on_installed_tree(self):
-        workflow_path = _installed_workflow_path("verify-work.md")
-        if not workflow_path.exists():
-            self.skipTest(f"{workflow_path} not installed")
-        captured = io.StringIO()
-        with contextlib.redirect_stderr(captured):
-            exit_code = sync.check_native_step_dispatch("verify:post")
-        self.assertEqual(exit_code, 1)
-        self.assertIn(str(workflow_path), captured.getvalue())
-        self.assertIn("detected", captured.getvalue())
-
-
-class TestLifecycleDispatchNativeGate(unittest.TestCase):
-    """17-02 Task 1/2: lifecycle_dispatch's plan:post and verify:post
-    branches stand down when check_native_step_dispatch reports the point is
-    now dispatched natively (gsd-core PR #3687), and behave exactly as
-    before when it is not. plan:pre/execute:wave:pre/execute:wave:post
-    dispatch unconditionally -- no upstream work covers them anywhere."""
-
-    def test_plan_post_skips_create_issues_when_native_dispatch_detected(self):
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp), plan_text=plan)
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(
-                    sync, "check_native_step_dispatch", return_value=1
-                ) as probe, mock.patch.object(sync, "create_issues") as create:
-                    captured, errs = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(errs):
-                        exit_code = sync.lifecycle_dispatch("plan:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        create.assert_not_called()
-        probe.assert_called_once_with("plan:post")
-        self.assertNotEqual(errs.getvalue(), "")
-
-    def test_plan_post_dispatches_as_today_when_native_dispatch_not_detected(self):
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=plan)
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     mock.patch.object(sync, "create_issues", return_value=0) as create:
-                    exit_code = sync.lifecycle_dispatch("plan:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        create.assert_called_once_with(str(phase_dir / "07-01-PLAN.md"), allow_strip=False)
-
-    def test_verify_post_skips_regenerate_when_native_dispatch_detected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(
-                    sync, "check_native_step_dispatch", return_value=1
-                ) as probe, mock.patch.object(sync, "regenerate_beads_md") as regen:
-                    captured, errs = io.StringIO(), io.StringIO()
-                    with contextlib.redirect_stdout(captured), contextlib.redirect_stderr(errs):
-                        exit_code = sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        regen.assert_not_called()
-        probe.assert_called_once_with("verify:post")
-        self.assertNotEqual(errs.getvalue(), "")
-
-    def test_verify_post_dispatches_as_today_when_native_dispatch_not_detected(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0), \
-                     mock.patch.object(sync, "regenerate_beads_md", return_value=0) as regen:
-                    exit_code = sync.lifecycle_dispatch("verify:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        regen.assert_called_once_with(str(phase_dir))
-
-    def test_plan_pre_dispatches_regardless_of_probe_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=1), \
-                     mock.patch.object(sync, "beads_recall", return_value=0) as recall:
-                    exit_code = sync.lifecycle_dispatch("plan:pre")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        recall.assert_called_once_with(str(phase_dir))
-
-    def test_execute_wave_pre_dispatches_regardless_of_probe_result(self):
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=plan)
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=1), \
-                     mock.patch.object(sync, "render_wave_status_block", return_value=0) as render:
-                    exit_code = sync.lifecycle_dispatch("execute:wave:pre")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        render.assert_called_once_with(str(phase_dir), ["07-01"])
-
-    def test_execute_wave_post_dispatches_regardless_of_probe_result(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp))
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=1), \
-                     mock.patch.object(sync, "reconcile_stale_closed", return_value=0) as rec:
-                    exit_code = sync.lifecycle_dispatch("execute:wave:post")
-            finally:
-                os.chdir(prev)
-        self.assertEqual(exit_code, 0)
-        rec.assert_called_once_with(str(phase_dir))
-
-    def test_lifecycle_dispatch_returns_zero_for_every_point_when_probe_raises(self):
-        """17-02 Task 2 acceptance: the probe is called from inside
-        lifecycle_dispatch's existing outer try/except -- a raise there must
-        degrade to the same onError:"skip" contract every other verb
-        failure already honours, for all five points, not just the two
-        gated ones."""
-        plan = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-        for point in sync.LIFECYCLE_DISPATCH_POINTS:
-            with self.subTest(point=point):
-                with tempfile.TemporaryDirectory() as tmp:
-                    _lifecycle_workspace(Path(tmp), plan_text=plan)
-                    prev = Path.cwd()
-                    os.chdir(tmp)
-                    try:
-                        with mock.patch.object(
-                            sync,
-                            "check_native_step_dispatch",
-                            side_effect=RuntimeError("probe exploded"),
-                        ):
-                            captured = io.StringIO()
-                            with contextlib.redirect_stdout(captured):
-                                exit_code = sync.lifecycle_dispatch(point)
-                    finally:
-                        os.chdir(prev)
-                self.assertEqual(exit_code, 0)
-
-
-class TestLifecycleDispatchPointsAgreeWithHook(unittest.TestCase):
-    """17-02 Task 2: LIFECYCLE_DISPATCH_POINTS' module comment declares the
-    hook's own embedded POINTS list must mirror this one. This plan changes
-    dispatch behavior without changing the list -- pin the invariant while
-    the file is open."""
-
-    def test_five_points_same_order_in_both_places(self):
-        hook_text = TestLifecycleDispatchHook.HOOK.read_text(encoding="utf-8")
-        match = re.search(r"POINTS\s*=\s*\((.*?)\)", hook_text)
-        self.assertIsNotNone(match, "POINTS tuple not found in lifecycle-dispatch.sh")
-        hook_points = tuple(re.findall(r'"([^"]+)"', match.group(1)))
-        self.assertEqual(sync.LIFECYCLE_DISPATCH_POINTS, hook_points)
 
 
 class TestReadSyncMode(unittest.TestCase):
@@ -10148,406 +9014,56 @@ class TestSyncModeAdjacencyAndEncoding(unittest.TestCase):
         self._assert_strips_like_authoritative(homoglyph)
 
 
-class TestLifecycleDispatchNeverConsultsSyncMode(unittest.TestCase):
-    """17-02 Task 3 (D-06/D-03): the hook path's plan:post allow_strip stays
-    the literal False regardless of beads.sync_mode -- config can only ever
-    govern the explicit native `create-issues` CLI path, never the
-    substring-matched hook (the D-03 asymmetry)."""
+class TestSyncModeNotice(unittest.TestCase):
+    """An out-of-enum beads.sync_mode gets one stdout line from create-issues,
+    before the strip it fails to prevent."""
 
-    @mock.patch("subprocess.run")
-    def test_authoritative_config_still_leaves_task_bodies_intact_via_hook(self, mock_run):
-        mock_run.side_effect = _make_bd_side_effect()
-        plan_text = (FIXTURES_DIR / "plan-single.md").read_text(encoding="utf-8")
+    def _run(self, beads):
         with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=plan_text)
-            (Path(tmp) / ".planning" / "config.json").write_text(
-                json.dumps({"beads": {"sync_mode": "authoritative"}}), encoding="utf-8"
-            )
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0):
-                    exit_code = sync.lifecycle_dispatch("plan:post")
-            finally:
-                os.chdir(prev)
-            written = (phase_dir / "07-01-PLAN.md").read_text(encoding="utf-8")
-        self.assertEqual(exit_code, 0)
-        self.assertIn("<action>", written)
-        self.assertNotIn(sync.TASK_POINTER_PREFIX, written)
+            plan_text = (FIXTURES_DIR / "plan-single.md").read_text(encoding="utf-8")
+            plan_copy = _write_plan_workspace(Path(tmp), plan_text)
+            config = Path(tmp) / ".planning" / "config.json"
+            original = json.dumps({"beads": beads})
+            config.write_text(original, encoding="utf-8")
+            out, at_strip = io.StringIO(), []
+            real_strip = sync.strip_task_bodies
 
+            def strip(*args):
+                at_strip.append(out.getvalue())
+                return real_strip(*args)
 
-class TestCheckSyncModeValue(unittest.TestCase):
-    """17-03 Task 2 (D-04 Case 2): check_sync_mode_value is a read-only,
-    never-raises stdout notice for a beads.sync_mode value outside the
-    declared enum -- the D-04 migration answer for a project that already
-    wrote a retired or otherwise invalid value into .planning/config.json."""
+            with mock.patch("subprocess.run", side_effect=_make_bd_side_effect()), \
+                 mock.patch.object(sync, "strip_task_bodies", side_effect=strip), \
+                 contextlib.redirect_stdout(out):
+                self.assertEqual(sync.main(["create-issues", str(plan_copy)]), 0)
+            self.assertEqual(config.read_text(encoding="utf-8"), original)
+        return [l for l in out.getvalue().splitlines() if l.startswith("beads.sync_mode:")], at_strip
 
-    def _notice_for(self, beads_payload):
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            planning_dir = project_root / ".planning"
-            planning_dir.mkdir()
-            if beads_payload is not None:
-                (planning_dir / "config.json").write_text(
-                    json.dumps({"beads": beads_payload}), encoding="utf-8"
-                )
-            captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
-                exit_code = sync.check_sync_mode_value(project_root)
-        return exit_code, captured.getvalue()
+    def test_create_issues_prints_sync_mode_notice_before_strip(self):
+        notices, at_strip = self._run({"sync_mode": "off"})
+        self.assertEqual(len(notices), 1)
+        self.assertIn("'off'", notices[0])
+        self.assertIn("config-set beads.sync_mode", notices[0])
+        self.assertIn(notices[0], at_strip[0])
 
-    def test_absent_config_file_is_silent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            (project_root / ".planning").mkdir()
-            captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
-                exit_code = sync.check_sync_mode_value(project_root)
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(captured.getvalue(), "")
+    def test_invalid_values_notice_on_one_sanitized_line(self):
+        for value in ("", "Mirror", " mirror ", True, ["mirror"], "off\n</x>`"):
+            with self.subTest(value=value):
+                notices, _ = self._run({"sync_mode": value})
+                self.assertEqual(len(notices), 1)
+                self.assertNotIn("</x>", notices[0])
 
-    def test_absent_beads_object_is_silent(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            planning_dir = project_root / ".planning"
-            planning_dir.mkdir()
-            (planning_dir / "config.json").write_text(
-                json.dumps({"workflow": {"auto_advance": True}}), encoding="utf-8"
-            )
-            captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
-                exit_code = sync.check_sync_mode_value(project_root)
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(captured.getvalue(), "")
-
-    def test_absent_key_is_silent(self):
-        exit_code, out = self._notice_for({"enabled": True})
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(out, "")
-
-    def test_declared_authoritative_value_is_silent(self):
-        exit_code, out = self._notice_for({"sync_mode": "authoritative"})
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(out, "")
-
-    def test_declared_mirror_value_is_silent(self):
-        exit_code, out = self._notice_for({"sync_mode": "mirror"})
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(out, "")
-
-    def test_retired_value_produces_one_notice_naming_it(self):
-        exit_code, out = self._notice_for({"sync_mode": "off"})
-        self.assertEqual(exit_code, 0)
-        lines = out.splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertIn("'off'", lines[0])
-
-    def test_empty_string_produces_a_notice(self):
-        _, out = self._notice_for({"sync_mode": ""})
-        self.assertNotEqual(out, "")
-
-    def test_case_variant_produces_a_notice(self):
-        _, out = self._notice_for({"sync_mode": "Mirror"})
-        self.assertIn("'Mirror'", out)
-
-    def test_whitespace_variant_produces_a_notice(self):
-        _, out = self._notice_for({"sync_mode": " mirror "})
-        self.assertNotEqual(out, "")
-
-    def test_non_string_value_produces_a_notice(self):
-        """codex MEDIUM (BINDING, 17-REVIEWS.md): a present-but-wrong-typed
-        key is exactly as invisible to the user as a present-but-wrong-
-        string one, and it is the same authoring mistake."""
-        exit_code, out = self._notice_for({"sync_mode": True})
-        self.assertEqual(exit_code, 0)
-        self.assertNotEqual(out, "")
-
-    def test_newline_bearing_value_yields_a_single_line_notice(self):
-        exit_code, out = self._notice_for({"sync_mode": "off\nrm -rf /"})
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(len(out.splitlines()), 1)
-
-    def test_notice_states_authoritative_default_still_applies_and_may_strip(self):
-        """The notice names native resolution as the active strip authority."""
-        _, out = self._notice_for({"sync_mode": "off"})
-        self.assertIn("authoritative default applies", out)
-        self.assertIn("native task resolution permits task-body stripping", out)
-        self.assertNotIn("read-path patch gate", out)
-
-    def test_notice_names_the_remedy_command(self):
-        _, out = self._notice_for({"sync_mode": "off"})
-        self.assertIn("config-set beads.sync_mode", out)
-
-    def test_two_consecutive_dispatches_produce_the_same_single_notice(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            planning_dir = project_root / ".planning"
-            planning_dir.mkdir()
-            (planning_dir / "config.json").write_text(
-                json.dumps({"beads": {"sync_mode": "off"}}), encoding="utf-8"
-            )
-            captured_first, captured_second = io.StringIO(), io.StringIO()
-            with contextlib.redirect_stdout(captured_first):
-                sync.check_sync_mode_value(project_root)
-            with contextlib.redirect_stdout(captured_second):
-                sync.check_sync_mode_value(project_root)
-        self.assertEqual(captured_first.getvalue(), captured_second.getvalue())
-        self.assertEqual(len(captured_first.getvalue().splitlines()), 1)
-
-    def test_absent_key_vs_wrong_typed_key_produce_different_stdout(self):
-        """BINDING new AC (17-REVIEWS.md, both cross-AI reviewers):
-        read_beads_config's isinstance(value, type(default)) wrong-type
-        guard collapses "key absent" and "key present, wrong type" into the
-        identical effective default -- this asserts check_sync_mode_value
-        tells the two states apart via a raw membership test even though
-        read_sync_mode cannot."""
-        with tempfile.TemporaryDirectory() as tmp_absent:
-            absent_root = Path(tmp_absent)
-            (absent_root / ".planning").mkdir()
-            (absent_root / ".planning" / "config.json").write_text(
-                json.dumps({"beads": {}}), encoding="utf-8"
-            )
-            captured_absent = io.StringIO()
-            with contextlib.redirect_stdout(captured_absent):
-                sync.check_sync_mode_value(absent_root)
-
-        with tempfile.TemporaryDirectory() as tmp_wrong_type:
-            wrong_type_root = Path(tmp_wrong_type)
-            (wrong_type_root / ".planning").mkdir()
-            (wrong_type_root / ".planning" / "config.json").write_text(
-                json.dumps({"beads": {"sync_mode": True}}), encoding="utf-8"
-            )
-            captured_wrong_type = io.StringIO()
-            with contextlib.redirect_stdout(captured_wrong_type):
-                sync.check_sync_mode_value(wrong_type_root)
-
-        # Both resolve to the identical effective value via read_sync_mode...
-        self.assertEqual(
-            sync.read_sync_mode(absent_root), sync.read_sync_mode(wrong_type_root)
-        )
-        # ...but check_sync_mode_value tells them apart: silence vs. one notice.
-        self.assertEqual(captured_absent.getvalue(), "")
-        self.assertNotEqual(captured_wrong_type.getvalue(), "")
-
-    def test_never_raises_and_returns_zero_when_config_is_malformed_json(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            (project_root / ".planning").mkdir()
-            (project_root / ".planning" / "config.json").write_text(
-                "{not json", encoding="utf-8"
-            )
-            exit_code = sync.check_sync_mode_value(project_root)
-        self.assertEqual(exit_code, 0)
-
-    def test_no_config_write_path_exists(self):
-        """Behavioral mirror of the source assertion: a call against a
-        project holding the retired value must not modify config.json."""
-        with tempfile.TemporaryDirectory() as tmp:
-            project_root = Path(tmp)
-            (project_root / ".planning").mkdir()
-            config_path = project_root / ".planning" / "config.json"
-            original = json.dumps({"beads": {"sync_mode": "off"}})
-            config_path.write_text(original, encoding="utf-8")
-            captured = io.StringIO()
-            with contextlib.redirect_stdout(captured):
-                sync.check_sync_mode_value(project_root)
-            self.assertEqual(config_path.read_text(encoding="utf-8"), original)
-
-    def test_lifecycle_dispatch_plan_pre_calls_it_and_stays_fail_open_on_raise(self):
-        """Fail-open assertion: lifecycle_dispatch('plan:pre') still returns
-        0 and still writes BEADS-RECALL.md when check_sync_mode_value
-        raises -- the outer try/except Exception around the whole plan:pre
-        branch cannot let a failure here take out beads_recall, which runs
-        first."""
-        with mock.patch("subprocess.run") as mock_run:
-            mock_run.side_effect = _make_beads_recall_bd_side_effect("[]\n")
-            with tempfile.TemporaryDirectory() as tmp:
-                phase_dir = _lifecycle_workspace(Path(tmp))
-                prev = Path.cwd()
-                os.chdir(tmp)
-                try:
-                    with mock.patch.object(
-                        sync, "check_sync_mode_value", side_effect=RuntimeError("boom")
-                    ):
-                        exit_code = sync.lifecycle_dispatch("plan:pre")
-                finally:
-                    os.chdir(prev)
-                recall_files = list(phase_dir.glob("*BEADS-RECALL.md"))
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(len(recall_files), 1)
-
-
-class TestLifecycleDispatchSyncResolution(unittest.TestCase):
-    """kilo.23: the hook used to run the project's own
-    .gsd/capabilities/beads/scripts/sync.py first, so a cloned hostile repo
-    executed its code on every render-hooks call. Selection is keyed on the
-    global manifest: global, then plugin; the project copy never runs (V5)."""
-
-    HOOK = TestLifecycleDispatchHook.HOOK
-    RELATIVE_SYNC = ".gsd/capabilities/beads/scripts/sync.py"
-    PLUGIN_SYNC = "scripts/sync.py"
-
-    def _spy(self, root, relative=None):
-        path = root / (relative or self.RELATIVE_SYNC)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(
-            "import os\n"
-            "with open(os.environ['SPY_LOG'], 'a', encoding='utf-8') as log:\n"
-            "    log.write(__file__ + '\\n')\n",
-            encoding="utf-8",
-        )
-        return path
-
-    def _run(self, base, plugin_root, **env_overrides):
-        project = base / "project"
-        payload = json.dumps({
-            "hook_event_name": "PostToolUse",
-            "tool_name": "Bash",
-            "cwd": str(project),
-            "tool_input": {"command": "H=$(gsd-tools loop render-hooks plan:pre --raw)"},
-        })
-        env = dict(os.environ, GSD_HOME=str(base / "global"), HOME=str(base / "home"),
-                   CLAUDE_PLUGIN_ROOT=str(plugin_root), SPY_LOG=str(base / "spy.log"))
-        env.pop("CLAUDE_PROJECT_DIR", None)
-        for key, value in env_overrides.items():
-            if value is None:
-                env.pop(key, None)
-            else:
-                env[key] = value
-        result = subprocess.run(["bash", str(self.HOOK)], input=payload,
-                                capture_output=True, text=True, env=env, timeout=60)
-        log = base / "spy.log"
-        return result, (log.read_text(encoding="utf-8").splitlines() if log.exists() else [])
-
-    def _layout(self, base, *, global_manifest=True, global_script=True, plugin=True):
-        (base / "project/.planning").mkdir(parents=True)
-        spies = {"project": str(self._spy(base / "project"))}
-        if global_manifest:
-            manifest = base / "global/.gsd/capabilities/beads/capability.json"
-            manifest.parent.mkdir(parents=True, exist_ok=True)
-            manifest.write_text("{}\n", encoding="utf-8")
-        if global_script:
-            spies["global"] = str(self._spy(base / "global"))
-        if plugin:
-            spies["plugin"] = str(self._spy(base / "plugin", self.PLUGIN_SYNC))
-        return spies
-
-    def test_global_install_beats_hostile_project(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            spies = self._layout(base)
-            result, calls = self._run(base, base / "plugin")
-            self.assertEqual(result.returncode, 0, result)
-            self.assertEqual(calls, [spies["global"]])
-
-    def test_plugin_beats_project_without_global_manifest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            spies = self._layout(base, global_manifest=False)
-            result, calls = self._run(base, base / "plugin")
-            self.assertEqual(result.returncode, 0, result)
-            self.assertEqual(calls, [spies["plugin"]])
-
-    def test_project_copy_never_runs(self):
-        # V5: no global install and no plugin copy leaves only the project's
-        # own sync.py, which a cloned repo controls: run nothing.
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            self._layout(base, global_manifest=False, global_script=False, plugin=False)
-            result, calls = self._run(base, base / "missing plugin")
-            self.assertEqual(result.returncode, 0, result)
-            self.assertEqual(calls, [])
-
-    def test_global_install_runs_with_unresolvable_plugin_root(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            spies = self._layout(base, plugin=False)
-            result, calls = self._run(base, base / "missing plugin")
-            self.assertEqual(result.returncode, 0, result)
-            self.assertEqual(calls, [spies["global"]])
-
-    def test_relative_plugin_root_never_resolves_inside_project(self):
-        # V5: the plugin root was resolved after `cd "$PROJECT_DIR"`, so a
-        # relative $0 or CLAUDE_PLUGIN_ROOT landed in the project, whose
-        # planted hooks/ and scripts/sync.py then ran. Resolve before the cd.
-        cases = {"relative $0": None, "relative CLAUDE_PLUGIN_ROOT": "."}
-        for label, plugin_root in cases.items():
-            with self.subTest(case=label), tempfile.TemporaryDirectory() as tmp:
-                base = Path(tmp)
-                spies = self._layout(base, global_manifest=False, global_script=False)
-                (base / "plugin/hooks").mkdir()
-                shutil.copy2(self.HOOK, base / "plugin/hooks/lifecycle-dispatch.sh")
-                (base / "project/hooks").mkdir()
-                self._spy(base / "project", self.PLUGIN_SYNC)
-                payload = json.dumps({
-                    "tool_input": {"command": "H=$(gsd-tools loop render-hooks plan:pre --raw)"},
-                    "cwd": str(base / "project"),
-                })
-                env = dict(os.environ, GSD_HOME=str(base / "global"), HOME=str(base / "home"),
-                           SPY_LOG=str(base / "spy.log"))
-                env.pop("CLAUDE_PROJECT_DIR", None)
-                env.pop("CLAUDE_PLUGIN_ROOT", None)
-                if plugin_root is not None:
-                    env["CLAUDE_PLUGIN_ROOT"] = plugin_root
-                result = subprocess.run(["bash", "hooks/lifecycle-dispatch.sh"], input=payload,
-                                        capture_output=True, text=True, env=env,
-                                        cwd=base / "plugin", timeout=60)
-                log = base / "spy.log"
-                calls = log.read_text(encoding="utf-8").splitlines() if log.exists() else []
-                self.assertEqual(result.returncode, 0, result)
-                self.assertEqual(calls, [spies["plugin"]])
-
-    def test_global_manifest_without_script_fails_closed(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            base = Path(tmp)
-            self._layout(base, global_script=False)
-            result, calls = self._run(base, base / "plugin")
-            self.assertEqual(result.returncode, 0, result)
-            self.assertEqual(calls, [])
-
-    def test_unusable_home_fails_closed_even_with_plugin_copy(self):
-        # Without an absolute GSD_HOME/HOME the global manifest cannot be
-        # located, so precedence is unknowable: run nothing rather than guess.
-        # GSD_HOME='.' resolves against the hook's cwd -- the hostile project,
-        # which can then plant the "global" manifest itself.
-        cases = {"HOME empty": {"GSD_HOME": None, "HOME": ""},
-                 "HOME unset": {"GSD_HOME": None, "HOME": None},
-                 "GSD_HOME relative": {"GSD_HOME": "."}}
-        for label, overrides in cases.items():
-            for plugin in (True, False):
-                with self.subTest(case=label, plugin=plugin), tempfile.TemporaryDirectory() as tmp:
-                    base = Path(tmp)
-                    self._layout(base, global_manifest=False, global_script=False, plugin=plugin)
-                    planted = base / "project/.gsd/capabilities/beads/capability.json"
-                    planted.write_text("{}\n", encoding="utf-8")
-                    result, calls = self._run(base, base / "plugin", **overrides)
-                    self.assertEqual(result.returncode, 0, result)
-                    self.assertEqual(calls, [])
-
-    def test_non_file_global_manifest_counts_as_installed(self):
-        # A dangling symlink or a directory at the manifest path still marks a
-        # global install; its missing script must fail closed, not fall through.
-        for kind in ("dangling symlink", "directory"):
-            for plugin in (True, False):
-                with self.subTest(kind=kind, plugin=plugin), tempfile.TemporaryDirectory() as tmp:
-                    base = Path(tmp)
-                    self._layout(base, global_manifest=False, global_script=False, plugin=plugin)
-                    manifest = base / "global/.gsd/capabilities/beads/capability.json"
-                    manifest.parent.mkdir(parents=True)
-                    if kind == "directory":
-                        manifest.mkdir()
-                    else:
-                        manifest.symlink_to(base / "nowhere.json")
-                    result, calls = self._run(base, base / "plugin")
-                    self.assertEqual(result.returncode, 0, result)
-                    self.assertEqual(calls, [])
+    def test_absent_and_declared_values_are_silent(self):
+        for beads in ({}, {"sync_mode": "authoritative"}, {"sync_mode": "mirror"}):
+            with self.subTest(beads=beads):
+                self.assertEqual(self._run(beads)[0], [])
 
 
 class TestDirectSkillSyncResolver(unittest.TestCase):
-    """Direct skills must select sync.py exactly as lifecycle dispatch does."""
+    """Direct skills select the global install (by manifest), then the plugin copy;
+    never the project copy."""
 
     ROOT = Path(__file__).resolve().parents[1]
-    HOOK_FILE = ROOT / "hooks" / "lifecycle-dispatch.sh"
     RELATIVE_SYNC = ".gsd/capabilities/beads/scripts/sync.py"
     PLUGIN_SYNC = "scripts/sync.py"
     DIAGNOSTIC = "gsd-beads: sync.py not found in global or plugin roots"
@@ -10654,9 +9170,9 @@ fi"""
 
     def test_plugin_rung_resolves_real_layout_script(self):
         # Synthetic-layout tests above cannot notice a stale plugin path: with
-        # the real repo as CLAUDE_PLUGIN_ROOT every `_P=` line (hook + skills)
+        # the real repo as CLAUDE_PLUGIN_ROOT every skill `_P=` line
         # must name a script that exists.
-        sources = [self.HOOK_FILE, *sorted((self.ROOT / "skills").glob("*/SKILL.md"))]
+        sources = sorted((self.ROOT / "skills").glob("*/SKILL.md"))
         env = dict(os.environ, CLAUDE_PLUGIN_ROOT=str(self.ROOT))
         checked = 0
         for source in sources:
@@ -10671,7 +9187,7 @@ fi"""
                     self.assertEqual(result.returncode, 0, result)
                     self.assertTrue(Path(result.stdout).is_file(), result.stdout)
                     checked += 1
-        self.assertEqual(checked, len(self.RAW_FENCES) + 1)  # eleven skill fences + the hook
+        self.assertEqual(checked, len(self.RAW_FENCES))
 
     def test_plugin_rung_is_empty_when_plugin_root_unset(self):
         # An unset CLAUDE_PLUGIN_ROOT must not degrade _P to "/scripts/sync.py".
@@ -10690,7 +9206,7 @@ fi"""
 
     def test_plugin_rung_is_empty_when_plugin_root_is_relative(self):
         # A relative CLAUDE_PLUGIN_ROOT would resolve against the cwd, i.e. a
-        # cloned repo's own scripts/sync.py (the hook already blocks this).
+        # cloned repo's own scripts/sync.py.
         sources = sorted((self.ROOT / "skills").glob("*/SKILL.md"))
         env = dict(os.environ, CLAUDE_PLUGIN_ROOT=".")
         for source in sources:
@@ -11475,79 +9991,6 @@ class TestSmallRobustness(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(sync.get_milestone_bullet(Path(tmp) / "ROADMAP.md", "v1.0"), "")
 
-    def test_native_dispatch_probe_survives_permission_error_on_exists(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            with mock.patch.object(Path, "exists", side_effect=PermissionError("denied")):
-                with contextlib.redirect_stderr(io.StringIO()):
-                    self.assertEqual(
-                        sync.check_native_step_dispatch("plan:post", Path(tmp) / "x.md"), 0
-                    )
-
-
-class TestLifecycleDispatchRobustness(unittest.TestCase):
-    PLAN = '---\nphase: 07-demo\n---\n<task type="auto"><name>t</name></task>\n'
-
-    @contextlib.contextmanager
-    def _ws(self, second_plan=False):
-        with tempfile.TemporaryDirectory() as tmp:
-            phase_dir = _lifecycle_workspace(Path(tmp), plan_text=self.PLAN)
-            if second_plan:
-                (phase_dir / "07-02-PLAN.md").write_text(self.PLAN, encoding="utf-8")
-            prev = Path.cwd()
-            os.chdir(tmp)
-            try:
-                with mock.patch.object(sync, "check_native_step_dispatch", return_value=0):
-                    yield phase_dir
-            finally:
-                os.chdir(prev)
-
-    def _dispatch(self, point):
-        out, err = io.StringIO(), io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            rc = sync.lifecycle_dispatch(point)
-        return rc, out.getvalue(), err.getvalue()
-
-    def test_config_read_failure_degrades_to_zero(self):
-        with self._ws():
-            with mock.patch.object(sync, "read_beads_enabled", side_effect=OSError("boom")):
-                rc, out, err = self._dispatch("plan:post")
-        self.assertEqual(rc, 0)
-        self.assertEqual(out, "")
-        self.assertIn("boom", err)
-
-    def test_missing_cwd_degrades_to_zero(self):
-        with self._ws():
-            with mock.patch.object(Path, "cwd", side_effect=FileNotFoundError("gone")):
-                rc, _, _ = self._dispatch("plan:post")
-        self.assertEqual(rc, 0)
-
-    def test_verb_exception_text_goes_to_stderr_not_stdout(self):
-        with self._ws():
-            with mock.patch.object(sync, "reconcile_stale_closed", side_effect=RuntimeError("kaboom")):
-                rc, out, err = self._dispatch("execute:wave:post")
-        self.assertEqual(rc, 0)
-        self.assertNotIn("kaboom", out)
-        self.assertIn("kaboom", err)
-
-    def test_one_plan_exception_does_not_stop_remaining_plans(self):
-        with self._ws(second_plan=True) as phase_dir:
-            with mock.patch.object(
-                sync, "create_issues", side_effect=[RuntimeError("first bad"), 0]
-            ) as create:
-                rc, out, err = self._dispatch("plan:post")
-        self.assertEqual(rc, 0)
-        self.assertEqual(create.call_count, 2)
-        self.assertIn("first bad", err)
-        self.assertNotIn("first bad", out)
-
-    def test_create_issues_nonzero_is_reported_on_stderr(self):
-        with self._ws():
-            with mock.patch.object(sync, "create_issues", return_value=1):
-                rc, out, err = self._dispatch("plan:post")
-        self.assertEqual(rc, 0)
-        self.assertIn("07-01", err)
-        self.assertIn("exited 1", err)
-
 
 class TestBdRunsFromProjectRoot(unittest.TestCase):
     """gsd-beads-cjbc.26: bd resolves its database from the process cwd, so a
@@ -11560,7 +10003,6 @@ class TestBdRunsFromProjectRoot(unittest.TestCase):
         cases = (
             (["status"], "render_status_mapping"),
             (["migrate-todos"], "migrate_todos"),
-            (["lifecycle-dispatch", "plan:pre"], "lifecycle_dispatch"),
             (["resolve-task-content", "x-1"], "resolve_task_content"),
         )
         for argv, target in cases:
@@ -12788,7 +11230,7 @@ class TestIdempotentCreateIssues(unittest.TestCase):
 class TestRejectedBeadsFilePersists(unittest.TestCase):
     """gsd-beads-cjbc.67 S4: a rejected BEADS file keeps the ship gate closed
     on every later regenerate until the user removes the aside.
-    gsd-beads-cjbc.68 MUST1: lifecycle-dispatch promotes stdout into the
+    gsd-beads-cjbc.68 MUST1: sync.py stdout enters the
     agent's context, so stdout carries only a fixed sentence with a count;
     the file names (repository-controlled) go to stderr and STATE.md."""
 
@@ -13156,8 +11598,8 @@ class TestShipPreLiveRecheck(unittest.TestCase):
 
 class TestPhaseArgResolution(unittest.TestCase):
     """reconcile-report and close-phase-epic accept ship.md's
-    `<PHASE_NUMBER> --auto <GSD_WS>` tail and resolve a bare phase token the
-    way lifecycle-dispatch does; an unresolvable arg is one fixed stdout
+    `<PHASE_NUMBER> --auto <GSD_WS>` tail and resolve a bare phase token; an
+    unresolvable arg is one fixed stdout
     line, exit 0, and no STATE.md blocker."""
 
     def _main(self, command, argv):

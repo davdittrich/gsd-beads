@@ -240,33 +240,6 @@ SOLUTION_RE = re.compile(r"^##\s*Solution\s*\n(.*)", re.MULTILINE | re.DOTALL)
 # future idea, not a migrated todo's severity.
 SEVERITY_TO_PRIORITY = {"blocker": 0, "major": 1, "minor": 2, "cosmetic": 3}
 BEADS_MD_FIELD_RE = re.compile(r"^(\w+):\s*(.*)$", re.MULTILINE)
-# gh-2: the lifecycle points `lifecycle_dispatch` handles -- every `steps[]`
-# entry in capability.json EXCEPT `ship:pre`, which gsd-core 1.18.0+
-# dispatches natively. Order is the
-# lifecycle's, not alphabetical, and `hooks/lifecycle-dispatch.sh` carries
-# the same list: any change here must be mirrored there.
-LIFECYCLE_DISPATCH_POINTS = (
-    "plan:pre",
-    "plan:post",
-    "execute:wave:pre",
-    "execute:wave:post",
-    "verify:post",
-)
-# 17-02 Task 1 (D-05): gsd-core PR #3687 (merged to `next` 2026-08-19,
-# unreleased as of 1.11.0) adds native generic `kind == "step"` dispatch at
-# these two points only -- `check_native_step_dispatch` probes the installed
-# workflow file each maps onto, scoped to the point's own
-# `render-hooks <point> --raw` region so it does not false-positive on the
-# unrelated `kind == "step"`/`kind == "gate"` mentions both shipped 1.11.0
-# files carry outside that region. `execute:wave:pre`/`execute:wave:post`
-# are deliberately absent -- no upstream work covers them anywhere.
-NATIVE_STEP_DISPATCH_WORKFLOW_FILES = {
-    "plan:post": "plan-phase.md",
-    "verify:post": "verify-work.md",
-}
-NATIVE_STEP_DISPATCH_REGION_LINES = 120
-_GENERIC_STEP_KIND_RE = re.compile(r'\bkind\s*==\s*"step"')
-_STEP_QUALIFIER_RE = re.compile(r'\b(?:capId\s*==|ref\.skill\s*==)')
 # B13/D-08: on-demand `status` with no phase_dir argument resolves the
 # current/last-active phase from STATE.md's frontmatter -- single-token
 # style matching BEADS_EPIC_RE.
@@ -407,7 +380,7 @@ def append_state_blocker(state_path, message):
     newlines a reader would trust, so one must never let it inject its own
     bullet or markdown heading into STATE.md. Deduped on (date, message),
     not message alone (gh-17 F-04 / review finding): the same parse failure
-    is reachable through more than one read path in one lifecycle dispatch
+    is reachable through more than one read path in one lifecycle point
     and must not double the bullet that day, but a failure that is still
     happening a day later must still get its own dated bullet -- deduping
     on message alone would silence a genuinely recurring failure forever
@@ -497,8 +470,8 @@ def confined(root, *parts):
     guard, since argv is this script's trusted principal (a human or an
     already-trusted harness invokes the CLI directly, unlike PLAN.md text,
     which a different, weaker principal authors -- see the module docstring
-    and T-01-02's own threat model). The one exception is `lifecycle_dispatch`'s
-    optional phase argument: the hook path may one day carry it, so it is
+    and T-01-02's own threat model). The one exception is the phase argument of
+    `reconcile-report`/`close-phase-epic` (gsd-core workflow prose supplies it),
     resolved and confined to a direct child of `.planning/phases`."""
     candidate = root.joinpath(*parts).resolve()
     try:
@@ -1338,9 +1311,7 @@ def read_beads_config(project_root, key, default):
     guess, so `{"enabled": "false"}` cannot silently disable tracking.
 
     Read fresh on every call, never cached: D-11 requires the value at each
-    epic-creation call site, and `lifecycle_dispatch` needs it because
-    entering from a harness hook bypasses both the SKILL.md Step 1 config
-    gate and the capability registry that evaluates each hook's `when`.
+    epic-creation call site.
     """
     try:
         cfg = json.loads(
@@ -1372,16 +1343,13 @@ def read_sync_mode(project_root):
     """17-02 Task 3 (D-06): `beads.sync_mode`, default `"authoritative"`
     (matches capability.json's declared default). Governs ONLY the explicit
     native `create-issues` CLI path's strip permission -- `main()`'s
-    create-issues dispatch compares this against the mirror value.
-    `lifecycle_dispatch`'s plan:post branch never calls this: the hook's
-    `allow_strip=False` stays a literal, ungated by config (D-03). See
-    `create_issues`' docstring for the full asymmetry."""
+    create-issues dispatch compares this against the mirror value."""
     return read_beads_config(project_root, "sync_mode", "authoritative")
 
 
 # 17-03 Task 1 (D-01/D-02): the two beads.sync_mode values capability.json
-# declares -- the source of truth for check_sync_mode_value's "is this
-# declared" test below. Kept as a module constant rather than re-parsing
+# declares -- the source of truth for create_issues' "is this
+# declared" notice. Kept as a module constant rather than re-parsing
 # capability.json at runtime (sync.py never reads that file; see the
 # read_beads_enabled/read_sync_mode comment above for why each default is
 # instead written down once, here, beside the accessor that uses it).
@@ -1399,58 +1367,6 @@ def _sanitize_notice_value(value, max_len=80):
     text = value if isinstance(value, str) else str(value)
     text = "".join(ch for ch in text if ch.isprintable() and ch not in "<>`")
     return text[:max_len]
-
-
-def check_sync_mode_value(project_root):
-    """17-03 Task 2 (D-04 Case 2): read-only, never-raises notice for a
-    project whose `.planning/config.json` stores a `beads.sync_mode` value
-    outside the declared enum -- the retired `off` value, an empty string,
-    a case/whitespace variant, or a non-string type. Called from
-    `lifecycle_dispatch`'s `plan:pre` branch inside its
-    `try/except Exception`, so a failure here degrades to at most one skipped notice and cannot
-    take out `beads_recall`.
-
-    Prints to STDOUT -- `hooks/lifecycle-dispatch.sh` promotes only stdout
-    into `additionalContext`; the whole point of this notice is that a user
-    encounters it without taking any action, so a stderr line would be
-    exactly the invisible outcome the D-04 migration answer rejects. Do
-    not "fix" this to stderr.
-
-    Presence is answered by a membership test against the RAW parsed
-    `beads` mapping, before and independently of any effective-value read:
-    `read_beads_config`'s `isinstance(value, type(default))` wrong-type
-    guard returns the identical default for an absent key and for a
-    present key of the wrong type, so the effective-value reader
-    (`read_sync_mode`) alone cannot tell the two states apart
-    (17-REVIEWS.md, both cross-AI reviewers, BINDING). An absent key is
-    not an anomaly and produces nothing; a present key holding anything
-    outside `SYNC_MODE_VALUES` always notices, including a non-string
-    value -- an authoring mistake is exactly as invisible to the user as a
-    misspelled string.
-
-    Never writes to `.planning/config.json` -- a prohibition in this
-    plan's `must_haves`, not merely a preference.
-    """
-    try:
-        cfg = json.loads(
-            confined(project_root, ".planning", "config.json").read_text(encoding="utf-8")
-        )
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-        return 0
-    beads_cfg = cfg.get("beads") if isinstance(cfg, dict) else None
-    if not isinstance(beads_cfg, dict) or "sync_mode" not in beads_cfg:
-        return 0
-    value = beads_cfg["sync_mode"]
-    if isinstance(value, str) and value in SYNC_MODE_VALUES:
-        return 0
-    print(
-        f"beads.sync_mode: stored value {_sanitize_notice_value(value)!r} is not one of "
-        f"the declared values ({', '.join(sorted(SYNC_MODE_VALUES))}) -- the shipped "
-        "authoritative default applies, so native task resolution permits task-body "
-        "stripping. Remedy: gsd-tools config-set beads.sync_mode "
-        "authoritative (or mirror)."
-    )
-    return 0
 
 
 # TRUTH-04/D-07: a phase number (`"1.5"`, `"01.5"`, `"10.1"`, `"07"`) is
@@ -1512,145 +1428,6 @@ def _confined_phase_dir(project_root, arg):
     if phase_dir.parent != phases_root or not phase_dir.is_dir():
         raise ValueError(f"phase directory must be a direct child of {phases_root}")
     return phase_dir
-
-
-def lifecycle_dispatch(point, phase_dir_arg=None):
-    """gh-2: run the beads operation a lifecycle point declares, entered from
-    the plugin's `PostToolUse` hook rather than from gsd-core's workflow prose.
-    Why the hook exists at all is documented once, in
-    `hooks/lifecycle-dispatch.sh`'s header.
-
-    Each point maps onto an existing verb, all of them derivable from
-    `phase_dir` alone. An explicit task-local phase wins over STATE.md; the
-    STATE.md current phase remains the backward-compatible fallback. Explicit
-    input is confined to one direct child of `.planning/phases` before any
-    verb can run. `execute:wave:post` uses the phase-wide idempotent
-    `reconcile_stale_closed` backstop (D-08) rather than `close_wave`, and
-    `execute:wave:pre` renders a phase-wide (superset, never lossy)
-    `<beads_status>` block.
-
-    `plan:post` passes `allow_strip=False`: the hook's trigger is a substring
-    of a shell command, so a spurious fire is always possible, and the one
-    irreversible thing in this whole path is `strip_task_bodies` deleting the
-    only copy of a task's content from PLAN.md. Creating a bd issue by mistake
-    is recoverable; deleting prose is not.
-
-    Always returns 0. Every declared hook is `onError: "skip"`, and this is
-    the call site that has to honour that contract: an unknown point, an
-    opted-out project, a directory with no `.planning/`, an unresolvable
-    current phase, and an unexpected failure inside a verb each degrade to
-    at most one notice line. `ship:pre` is deliberately absent -- it dispatches
-    natively in gsd-core 1.18.0+, and adding it
-    here would double-record a `ship_override`.
-    """
-    if point not in LIFECYCLE_DISPATCH_POINTS:
-        return 0
-    try:
-        try:
-            project_root = find_project_root(Path.cwd())
-        except ValueError:
-            return 0
-        if not read_beads_enabled(project_root):
-            return 0
-        phase_dir = _resolve_default_phase_dir(project_root) if phase_dir_arg is None else None
-    except Exception as exc:  # noqa: BLE001 -- onError: "skip": a deleted cwd or unreadable config must not escape
-        print(f"lifecycle-dispatch {point}: skipped after an unexpected failure ({exc})", file=sys.stderr)
-        return 0
-    if phase_dir_arg is not None:
-        try:
-            phase_dir = _confined_phase_dir(project_root, phase_dir_arg)
-        except Exception as exc:  # noqa: BLE001 -- onError: "skip": any bad input degrades to a notice
-            print(
-                f"lifecycle-dispatch {point}: invalid explicit phase directory "
-                f"({exc}) -- skipped",
-                file=sys.stderr,
-            )
-            return 0
-    if phase_dir is None or not phase_dir.is_dir():
-        # stderr, not stdout: a repository between milestones has no
-        # `.planning/phases/` at all, so this fires on every render-hooks call
-        # in it. `hooks/lifecycle-dispatch.sh` promotes stdout to Claude's
-        # context and leaves stderr in the debug log, so a benign skip stays
-        # diagnosable without becoming per-call noise in the transcript.
-        reason = (
-            "no phase directory resolved from STATE.md's current_phase"
-            if phase_dir_arg is None
-            else f"explicit phase directory {phase_dir_arg!r} does not resolve to a directory"
-        )
-        print(f"lifecycle-dispatch {point}: {reason} -- skipped", file=sys.stderr)
-        return 0
-
-    try:
-        if point == "plan:pre":
-            beads_recall(str(phase_dir))
-            # 17-03 Task 2 (D-04 Case 2): stdout notice for an out-of-enum
-            # beads.sync_mode value -- this prints to stdout and runs inside
-            # this one try/except alongside beads_recall; see check_sync_mode_value's docstring
-            # for why stdout is the correct stream (WR-01).
-            check_sync_mode_value(project_root)
-        elif point == "plan:post":
-            # 17-02 Task 1 (D-05): gsd-core PR #3687 adds native generic
-            # kind == "step" dispatch here -- stand down rather than
-            # double-dispatch once it is detected on the installed
-            # workflow file. execute:wave:pre/execute:wave:post are
-            # deliberately NOT gated: no upstream work covers them anywhere.
-            if check_native_step_dispatch("plan:post"):
-                print(
-                    "lifecycle-dispatch plan:post: gsd-core now dispatches this point "
-                    "natively (PR #3687) -- skipped",
-                    file=sys.stderr,
-                )
-                return 0
-            plans = discover_plan_files(phase_dir)
-            if not plans:
-                # stderr for the same reason as the unresolved-phase skip above.
-                print(
-                    f"lifecycle-dispatch plan:post: no PLAN.md in {phase_dir.name} -- skipped",
-                    file=sys.stderr,
-                )
-                return 0
-            for plan_id in sorted(plans):
-                try:
-                    rc = create_issues(str(plans[plan_id]), allow_strip=False)
-                except Exception as exc:  # noqa: BLE001 -- one bad plan must not stop the rest
-                    print(
-                        f"lifecycle-dispatch plan:post: create-issues {plan_id} skipped "
-                        f"after an unexpected failure ({exc})",
-                        file=sys.stderr,
-                    )
-                    continue
-                if rc:
-                    print(
-                        f"lifecycle-dispatch plan:post: create-issues {plan_id} exited {rc}",
-                        file=sys.stderr,
-                    )
-        elif point == "execute:wave:pre":
-            render_wave_status_block(str(phase_dir), sorted(discover_plan_files(phase_dir)))
-        elif point == "execute:wave:post":
-            reconcile_stale_closed(str(phase_dir))
-        elif point == "verify:post":
-            # 17-02 Task 2: same native-dispatch gate as plan:post above.
-            if check_native_step_dispatch("verify:post"):
-                print(
-                    "lifecycle-dispatch verify:post: gsd-core now dispatches this point "
-                    "natively (PR #3687) -- skipped",
-                    file=sys.stderr,
-                )
-                return 0
-            try:
-                regenerate_beads_md(str(phase_dir))
-                close_phase_epic(str(phase_dir))
-            finally:
-                # gh-27: after, and never lost to, the regenerate output; its
-                # own failure must not mask a propagating regenerate error.
-                try:
-                    reconcile_report(str(phase_dir))
-                except Exception as exc:  # noqa: BLE001
-                    print(f"lifecycle-dispatch verify:post: reconcile skipped ({exc})", file=sys.stderr)
-    except Exception as exc:  # noqa: BLE001 -- onError: "skip" is the declared contract
-        # stderr, not stdout: stdout is promoted into Claude's context.
-        print(f"lifecycle-dispatch {point}: skipped after an unexpected failure ({exc})", file=sys.stderr)
-    return 0
 
 
 def milestone_epic_title(state_path):
@@ -2745,21 +2522,8 @@ def create_issues(plan_arg, allow_strip=True):
     destructive migration: it moves the ONLY copy of a task's content into a bd
     database the project may be gitignoring.
 
-    17-02 Task 3 (D-06) asymmetry -- which caller computes this flag from
-    what, and why:
-    - `lifecycle_dispatch`'s plan:post branch passes the literal `False`,
-      never consulting config. Its trigger is a substring of a shell
-      command, so a spurious fire is always possible, and an unattended
-      harness hook is the wrong principal to authorize an irreversible
-      deletion regardless of what a config file says (D-03). This is the
-      answer to the v1.3.0 incident and it does not change here.
-    - `main()`'s `create-issues` CLI dispatch computes this flag from
-      `read_sync_mode(project_root)`: `mirror` withholds the strip,
-      every other value (including the shipped `authoritative` default, no
-      config file at all, and the retired `off` value) behaves as before
-      this task. An explicit CLI invocation is a different, stronger
-      principal than a string-matched hook, so it is the one path config is
-      allowed to govern.
+    `main()`'s `create-issues` dispatch computes this flag from
+    `read_sync_mode(project_root)`: only `mirror` withholds the strip.
 
     Native task resolution now governs authoritative content reads, so the
     explicit CLI may strip without a local execute-plan patch gate.
@@ -2978,18 +2742,25 @@ def create_issues(plan_arg, allow_strip=True):
     if task_updates or placeholder_updates or native_updates or epic_created:
         # D-01/D-05: strip content only for tasks whose issue was created in
         # THIS run (task_updates/placeholder_updates). Native task resolution
-        # now provides the authoritative read path; the unattended hook
-        # remains non-destructive.
+        # now provides the authoritative read path.
         newly_created_ids = {issue_id for _, issue_id in task_updates} | {
             issue_id for _, issue_id in placeholder_updates
         }
         intact = None
         if newly_created_ids and not allow_strip:
-            print(
-                "beads-sync: hook-driven dispatch -- leaving task content in PLAN.md "
-                "(gh-2: an unattended dispatch never performs the authoritative strip)"
-            )
+            print("beads-sync: strip not allowed -- leaving task content in PLAN.md")
         elif newly_created_ids:
+            # Sentinel default: its type is `object`, so a stored value of any type comes back.
+            absent = object()
+            stored = read_beads_config(project_root, "sync_mode", absent)
+            if stored is not absent and not (isinstance(stored, str) and stored in SYNC_MODE_VALUES):
+                print(
+                    f"beads.sync_mode: stored value {_sanitize_notice_value(stored)!r} is not one of "
+                    f"the declared values ({', '.join(sorted(SYNC_MODE_VALUES))}) -- the shipped "
+                    "authoritative default applies, so native task resolution permits task-body "
+                    "stripping. Remedy: gsd-tools config-set beads.sync_mode "
+                    "authoritative (or mirror)."
+                )
             # gh#24: stripping deletes the only PLAN.md copy, so strip only
             # tasks whose stored bd description matches what was sent.
             by_id = dict(zip(task_ids, tasks))
@@ -3741,7 +3512,7 @@ def regenerate_beads_md(phase_dir_arg):
             "BEADS.md: foreign ship-gate artifact(s) rejected, gate fails closed until "
             "reviewed: " + "; ".join(rejected)
         )
-        # lifecycle-dispatch promotes stdout into the agent's context, and a
+        # stdout reaches the agent's context, and a
         # planted file name can carry newlines and <beads_status> tags: stdout
         # gets a fixed sentence and a count, the names only stderr and STATE.md.
         print(
@@ -4092,8 +3863,7 @@ def _phase_token_dir(phases_root, token):
 
 def _resolve_phase_arg(arg, command):
     """Phase directory for reconcile-report/close-phase-epic's argument,
-    resolved and confined exactly like lifecycle-dispatch's explicit phase
-    (`_confined_phase_dir`) against the project of the cwd: a bare token
+    resolved and confined by `_confined_phase_dir` against the project of the cwd: a bare token
     ("1", "01"), a bare directory name ("03-x"), a path relative to the
     project root, or an absolute path, each naming a direct non-symlink child
     of `.planning/phases`. Anything else, including no project above the cwd,
@@ -4463,128 +4233,6 @@ def ship_override(phase_dir_arg):
     return 0 if git_ok else 1
 
 
-def check_native_step_dispatch(point, workflow_path_override=None):
-    """D-05 diagnostic (17-02 Task 1): report whether the installed gsd-core
-    workflow file now dispatches `kind == "step"` hooks natively at this
-    lifecycle point -- gsd-core PR #3687 (merged to `next` 2026-08-19,
-    unreleased as of the installed 1.11.0), which `lifecycle_dispatch` needs
-    to know so it can stand down at `plan:post`/`verify:post` rather than
-    double-dispatch alongside gsd-core's own native loop.
-
-    Asks "does upstream now do this natively" (present means the hook is
-    redundant here).
-
-    Region-scoped, not whole-file: a whole-file `kind == "step"` grep is a
-    verified false positive on both shipped 1.11.0 workflow files --
-    `plan-phase.md` carries three unrelated occurrences outside the
-    `plan:post` region (the plan:pre generic contract, the auto-chain UI
-    branch, the intel step read) and `verify-work.md`'s own `verify:post`
-    region already carries one qualified to `ref.skill == "secure-phase"`.
-    The region is anchored on the point's own literal
-    `render-hooks <point> --raw` call and ends at the earlier of the next
-    non-fenced level-two heading or `NATIVE_STEP_DISPATCH_REGION_LINES`
-    lines past the anchor -- fence awareness matters because
-    `verify-work.md` prints heading-shaped lines inside fenced output
-    templates, which would otherwise terminate the region far too early.
-
-    Every miss -- unmapped point, missing file, unreadable file, no anchor,
-    no qualifying line in the region -- returns 0 (not detected), which
-    degrades to today's working double dispatch: the only acceptable
-    failure direction (D-05). Never raises.
-
-    WR-03: only the Claude runtime home (`CLAUDE_CONFIG_DIR`, default
-    `~/.claude`) is probed, every
-    message names the exact path checked. This probe's own diagnostics print to stderr: it is
-    called unconditionally at the top of the plan:post/verify:post
-    branches, before either knows whether there is anything to do, and
-    stdout is what a PostToolUse hook promotes into Claude's context -- a
-    benign "not detected, continuing as normal" diagnostic must not turn a
-    silent no-op (e.g. no PLAN.md in the phase) into per-call noise there.
-    """
-    filename = NATIVE_STEP_DISPATCH_WORKFLOW_FILES.get(point)
-    if filename is None:
-        return 0
-    if workflow_path_override:
-        workflow_path = Path(workflow_path_override)
-    else:
-        workflow_path = (
-            Path(os.environ.get("CLAUDE_CONFIG_DIR", str(Path.home() / ".claude")))
-            / "gsd-core"
-            / "workflows"
-            / filename
-        )
-    try:
-        found = workflow_path.exists()
-    except OSError:  # e.g. PermissionError on an unsearchable parent
-        found = False
-    if not found:
-        print(
-            f"native-step-dispatch probe ({point}): {workflow_path} not found -- "
-            "assuming not detected, lifecycle-dispatch keeps dispatching",
-            file=sys.stderr,
-        )
-        return 0
-    try:
-        text = workflow_path.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        print(
-            f"native-step-dispatch probe ({point}): {workflow_path} could not be read "
-            f"({exc}) -- assuming not detected, lifecycle-dispatch keeps dispatching",
-            file=sys.stderr,
-        )
-        return 0
-
-    # Flags may sit between the point and `--raw` (gsd-core 1.16 adds
-    # `--after-fingerprint "$PHASE_DIR"` at verify:post).
-    anchor_re = re.compile(rf"render-hooks {re.escape(point)}\b.*--raw")
-    lines = text.splitlines()
-    anchor_idx = next((i for i, line in enumerate(lines) if anchor_re.search(line)), None)
-    if anchor_idx is None:
-        print(
-            f"native-step-dispatch probe ({point}): no 'render-hooks {point} ... --raw' anchor found in "
-            f"{workflow_path} -- assuming not detected, lifecycle-dispatch keeps dispatching",
-            file=sys.stderr,
-        )
-        return 0
-
-    # Fence parity carries across the anchor: the anchor line itself commonly
-    # sits inside a ```bash ... ``` block opened BEFORE it (the shipped
-    # shape), so the closing fence line immediately after the anchor must
-    # not be mistaken for an opening one.
-    in_fence = False
-    for i in range(anchor_idx):
-        if lines[i].strip().startswith("```"):
-            in_fence = not in_fence
-
-    # gsd-beads-u67.13: fence state must carry through the SAME pass that
-    # finds the region boundary and matches the step arm -- computing
-    # region_end in one loop then re-matching over the sliced lines in a
-    # second, fence-blind loop let a kind=="step" line inside a fenced doc
-    # example (prose, not live dispatch text) false-positive as detected.
-    region_limit = min(anchor_idx + 1 + NATIVE_STEP_DISPATCH_REGION_LINES, len(lines))
-    for i in range(anchor_idx, region_limit):
-        line = lines[i]
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
-            continue
-        if not in_fence and i > anchor_idx and re.match(r"^##\s", line):
-            break
-        if not in_fence and _GENERIC_STEP_KIND_RE.search(line) and not _STEP_QUALIFIER_RE.search(line):
-            print(
-                f"native-step-dispatch probe ({point}): detected at {workflow_path} -- "
-                "lifecycle-dispatch standing down for this point",
-                file=sys.stderr,
-            )
-            return 1
-
-    print(
-        f"native-step-dispatch probe ({point}): not detected at {workflow_path} -- "
-        "lifecycle-dispatch continues dispatching",
-        file=sys.stderr,
-    )
-    return 0
-
-
 def main(argv=None):
     global _BD_CWD
     try:
@@ -4654,21 +4302,6 @@ def _main(argv):
         help="Exit 0 when the ship:pre gate passes (beads disabled, legacy phase, or BEADS.md counts 0), else 1 (gh#37)",
     )
     ship_gate_p.add_argument("phase_dir")
-    lifecycle_p = sub.add_parser(
-        "lifecycle-dispatch",
-        help="Run the beads operation a lifecycle point declares (gh-2); entered from the "
-        "plugin's PostToolUse hook, never from gsd-core workflow prose",
-    )
-    # Deliberately no `choices=`: argparse would exit 2 with a usage dump on an
-    # unrecognised point, and this verb's whole contract is that it never
-    # returns non-zero (every hook it serves is `onError: "skip"`).
-    lifecycle_p.add_argument("point")
-    lifecycle_p.add_argument(
-        "phase_dir",
-        nargs="?",
-        default=None,
-        help="Explicit phase directory; confined beneath the project .planning/phases root",
-    )
     sub.add_parser(
         "migrate-todos",
         help="One-shot migration of .planning/todos/pending/ entries into bd issues (B12)",
@@ -4681,7 +4314,7 @@ def _main(argv):
     status_p.add_argument("phase_dir", nargs="?", default=None)
     args = parser.parse_args(argv)
     # bd finds its database by walking up from cwd, so every verb pins it: a
-    # verb without a path argument (status, migrate-todos, lifecycle-dispatch,
+    # verb without a path argument (status, migrate-todos,
     # resolve-task-content) falls back to the process cwd, not to "unpinned".
     resolves_phase = args.command in ("close-phase-epic", "reconcile-report")
     _set_bd_root(
@@ -4701,8 +4334,7 @@ def _main(argv):
         return resolve_task_content(args.issue_id)
     if args.command == "create-issues":
         # 17-02 Task 3 (D-06): the explicit CLI path's strip permission is
-        # governed by beads.sync_mode -- the hook path (lifecycle_dispatch)
-        # never reaches this branch and stays ungated by design (D-03).
+        # governed by beads.sync_mode.
         # Fail-open: an unresolvable project root falls back to the
         # shipped authoritative default rather than raising.
         try:
@@ -4731,8 +4363,6 @@ def _main(argv):
         return ship_override(args.phase_dir)
     if args.command == "ship-gate":
         return ship_gate(args.phase_dir)
-    if args.command == "lifecycle-dispatch":
-        return lifecycle_dispatch(args.point, args.phase_dir)
     if args.command == "migrate-todos":
         try:
             project_root = find_project_root(Path.cwd())

@@ -73,7 +73,7 @@ Bump `--ref` to the latest tag from `git tag --sort=-creatordate | head -1` when
 The capability is on by default: `beads.enabled` defaults to `true`, so a fresh install runs
 with issue tracking on. Opt out by setting `beads.enabled: false` in the project's
 `.planning/config.json` — every step below checks that gate first and no-ops when a project has
-opted out (a skill prints a notice; the hook path stays silent). See [Configuration](#configuration) below for the full key
+opted out (a skill prints a notice). See [Configuration](#configuration) below for the full key
 list.
 
 gsd-core's own lifecycle commands drive `bd` state directly:
@@ -104,9 +104,7 @@ has at least one child, all closed. Otherwise the epic stays open and the open c
 printed. A milestone epic is never closed; an already-closed epic is a no-op. A `bd` timeout or
 failure appends a Blockers/Concerns note and never fails the phase.
 
-gsd-core dispatches `plan:post` and `verify:post` natively. The plugin's `PostToolUse`
-compatibility hook handles `plan:pre`, `execute:wave:pre`, and `execute:wave:post`;
-gsd-core 1.18.0+ dispatches `ship:pre` natively. See
+gsd-core dispatches every step and the `ship:pre` gate natively. See
 [How the lifecycle steps get dispatched](#how-the-lifecycle-steps-get-dispatched).
 
 The bare `bd` CLI still works as a manual escape hatch for inspecting or driving the same
@@ -124,51 +122,20 @@ See `.agents/skills/beads/SKILL.md` in this repo for the full command reference.
 
 `capability.json` declares eight `kind: "step"` hooks: the six per-point
 steps plus two `gsd-beads-close` steps (`verify:post`, `ship:pre`; they produce no file, so
-`--after-fingerprint` never skips them). gsd-core dispatches `plan:post` and `verify:post` steps
-natively. The compatibility dispatcher probes the installed workflow files at
-those two points and stands down when native dispatch is present, preventing
-duplicate `bd` mutations.
-
-The remaining compatibility points enter through
-`gsd_run loop render-hooks <point> --raw`. The plugin's `PostToolUse` hook
-(`hooks/lifecycle-dispatch.sh`) matches that Bash call and runs the declared
-operation for `plan:pre`, `execute:wave:pre`, and `execute:wave:post`.
-`ship:pre` is dispatched natively by gsd-core 1.18.0+. Every hook is `onError: skip`; before v0.3.0 the missing
-compatibility dispatch was silent, so a phase could plan and execute end-to-end
-with zero `bd` issues and nothing reporting it
-([#2](https://github.com/davdittrich/gsd-beads/issues/2)).
-
-The equivalent manual invocation, for a runtime with no `PostToolUse` support or for driving a
-point by hand: first set `SYNC_PY` with the resolver block from the `gsd-beads-sync` skill's
-fence, then run
-
-```bash
-python3 -I "$SYNC_PY" lifecycle-dispatch plan:pre
-```
-
-Without an argument the point runs against `STATE.md`'s `current_phase`. To target another phase
-(for example when planning phase 2 while phase 1 is current), add it: `lifecycle-dispatch plan:pre 02`
-or a directory under `.planning/phases/`. The argument is confined to a direct child of that
-directory; anything else, or a path that escapes it, is skipped with a stderr notice and exit 0. The
-`PostToolUse` hook cannot supply it, because `render-hooks` carries no phase; that needs gsd-core to
-transport phase context ([gsd-core#4030](https://github.com/open-gsd/gsd-core/issues/4030)).
+`--after-fingerprint` never skips them). gsd-core dispatches them natively, and each one
+is `onError: skip`.
 
 Never run a cwd-relative `.gsd/capabilities/beads/scripts/sync.py`: that executes whatever
 script the current repository ships
-([#20](https://github.com/davdittrich/gsd-beads/issues/20)). Skill fences and the hook
+([#20](https://github.com/davdittrich/gsd-beads/issues/20)). Skill fences
 resolve `sync.py` in this order: with a global install
 (`${GSD_HOME:-$HOME}/.gsd/capabilities/beads/capability.json` present, as any filesystem
 entry) its own script runs, and a missing script fails closed; otherwise the plugin copy.
 Both stop there and fail closed; the project's own copy never runs, so a project-scope-only
-install does not dispatch from the hook. Without an absolute `GSD_HOME` or `HOME` nothing runs. One
-consequence for development: inside a gsd-beads checkout the skills and hook run the
+install does not run. Without an absolute `GSD_HOME` or `HOME` nothing runs. One
+consequence for development: inside a gsd-beads checkout the skills run the
 *installed* global `sync.py`, not the working tree's, so reinstall the capability after
 editing `scripts/sync.py` (the test suite exercises the working tree directly).
-
-Valid points are `plan:pre`, `plan:post`, `execute:wave:pre`, `execute:wave:post` and
-`verify:post`. The verb always exits `0` — it honors the same `onError: skip` contract the hooks
-declare — and re-reads `beads.enabled` itself, because entering from a harness hook bypasses the
-capability registry that would normally evaluate each step's `when` condition.
 
 The `gsd-beads-close` skill runs `reconcile-report <phase directory>` right after `close-phase-epic`, at the same
 two dispatch points (`verify:post`, `ship:pre`). The report is read-only: a "Reconcile before completing" list of
@@ -179,16 +146,7 @@ names, so the same list repeats per phase. It never closes or updates a ticket a
 `ship_override`. It prints nothing when none are open and no source degraded; a degraded source (`BEADS-RECALL.md`
 absent or `recall_status: failed`, or an unreadable plan) prints a note instead of silence. A `bd` failure appends a
 `STATE.md` Blockers/Concerns note and never fails the phase. There is no dedup: on gsd-core 1.17 the list prints at
-each dispatch (execute-phase's, verify-work's and autonomous's `verify:post`, and `ship:pre`). The hook
-(`lifecycle-dispatch verify:post`) runs it only when the native-dispatch probe misses.
-
-The hook matches only a real invocation: a recognised tools shim (`gsd_run`, `gsd-tools`, or
-`node …/gsd-tools.cjs`) in shell command position, followed by `loop render-hooks <point> --raw`.
-A command that merely quotes or greps that string does not dispatch. And a hook-driven
-`plan:post` never strips `<task>` bodies out of `PLAN.md`, whatever the sync mode says —
-only an explicit `sync.py create-issues <plan>` does that. Both guards exist because the trigger
-is ultimately a substring of a shell command, so a spurious match can never be ruled out
-entirely; creating a `bd` issue by mistake is recoverable, deleting task prose is not.
+each dispatch (execute-phase's, verify-work's and autonomous's `verify:post`, and `ship:pre`).
 
 ## Configuration
 
@@ -199,7 +157,7 @@ object, and the shipped defaults are declared in
 | Key | Type | Values | Default | Effect |
 | :--- | :--- | :--- | :--- | :--- |
 | `beads.enabled` | boolean | `true` / `false` | `true` | Master toggle for the beads issue-tracking capability. |
-| `beads.sync_mode` | enum | `authoritative`, `mirror` | `"authoritative"` | Governs whether an explicit `sync.py create-issues <plan>` strips synced task bodies out of `PLAN.md`: `authoritative` strips because native task resolution reads authoritative content from `bd`, `mirror` never strips. `authoritative` strips a task only after one batched `bd show` returns the description and acceptance criteria that were sent (line endings and trailing spaces ignored). A mismatch gets one `bd update` repair and a re-check; if that still differs, or `bd` fails, the task stays in `PLAN.md` and is not retried by later syncs. Never governs the hook-driven `plan:post` dispatch, which never strips either way. |
+| `beads.sync_mode` | enum | `authoritative`, `mirror` | `"authoritative"` | Governs whether an explicit `sync.py create-issues <plan>` strips synced task bodies out of `PLAN.md`: `authoritative` strips because native task resolution reads authoritative content from `bd`, `mirror` never strips. `authoritative` strips a task only after one batched `bd show` returns the description and acceptance criteria that were sent (line endings and trailing spaces ignored). A mismatch gets one `bd update` repair and a re-check; if that still differs, or `bd` fails, the task stays in `PLAN.md` and is not retried by later syncs. |
 | `beads.ship_gate` | boolean | `true` / `false` | `true` | When true, `ship:pre` blocks on `BEADS.md`'s `blocking_open` or `diverged` frontmatter fields being non-zero, or `BEADS.md` is missing. The gate passes without `BEADS.md` only when `beads.enabled` is `false` or the phase is listed in `beads.legacy_phases`. |
 | `beads.legacy_phases` | list of strings | zero-padded phase numbers, e.g. `["01", "02"]` | `[]` | Phases that predate beads: `ship:pre` skips the gate for them. Any other phase without a synced epic still blocks, since that can be a failed `plan:post` sync. Not a declared gsd-core config slice (those have no list type); `sync.py` reads it from `.planning/config.json`. A non-list value counts as empty. |
 | `beads.epic_per` | enum | `phase`, `milestone` | `"phase"` | `phase`: one epic per phase, as today. `milestone`: one epic shared across every phase in the current milestone. |
@@ -217,13 +175,13 @@ object, and the shipped defaults are declared in
 
 ### How a value is resolved
 
-Every skill and the hook apply one gate: the capability is disabled only when
+Every skill and `sync.py` apply one gate: the capability is disabled only when
 `.planning/config.json` has a `beads` object whose `enabled` is the boolean `false`. Anything else
 (no file, no `beads` object, no `enabled` key) falls through to the `capability.json` default of
 `true`.
 
 When disabled, every lifecycle step no-ops rather than fails, since all eight steps are declared
-`onError: skip`. Skills print a notice; the hook path (`lifecycle-dispatch`) returns silently.
+`onError: skip`. Skills print a notice.
 
 `epic_per` is re-read fresh from `.planning/config.json` at each epic-creation call site, not
 resolved once per session, and falls back to `phase` when the file is absent, the JSON is
@@ -284,9 +242,7 @@ command yourself in a shell, never an agent on your behalf.
 | `GSD_HOME` | resolver bootstrap, `hooks/capability-auto-install.sh` | `Path.home()` / `$HOME` | Locates the installed native task-content resolver bundle and the shared per-capability `projection-v2` ledger. |
 
 gsd-beads only reads these — it never sets them — and every one has a working default, so none
-is required. The native-dispatch probe in `sync.py` probes the Claude runtime
-home only; it does not check other runtime homes such as `CODEX_HOME` or `CURSOR_CONFIG_DIR`.
-`sync.py`'s 15-second `bd` subprocess timeout is a module constant, not a configurable
+is required. `sync.py`'s 15-second `bd` subprocess timeout is a module constant, not a configurable
 environment variable.
 
 ### Not gsd-beads configuration
@@ -329,10 +285,6 @@ codex plugin remove beads-lifecycle@gsd-beads
   only `.beads/*.lock`, and the commit step of `/gsd:fast` runs `git add -A`, which stages it unless
   `commit_docs` is `false`.
 - **`resolves_issues` closes any open bd id.** A completed plan's `SUMMARY.md` frontmatter may list ids from outside the phase; they are syntax-checked only, so a typo or foreign id closes whatever it names.
-- **On a runtime without `PostToolUse`**, the native points still run; drive the three
-  compatibility points with `sync.py lifecycle-dispatch <point>`. The `execute:wave:pre`
-  `<beads_status>` block is phase-wide because the hook carries no wave plan-id list: a superset of
-  the wave's issues.
 - **This repository's own beads backend is Dolt-only.** There is no `.beads/issues.jsonl`
   passive export file in this repo at all — not merely a stale one. Dolt is the sole store;
   `bd dolt push`/`pull` is the sync path.
