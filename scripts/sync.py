@@ -2442,12 +2442,13 @@ def _resolve_marked_issue_ids(phase):
     return ids, rejected
 
 
-def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset()):
+def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset(), absent=frozenset()):
     """Return (diverged_count, task_status_by_id) (B10/D-04): a row whose id
     is a key in ordinal_map (i.e. a synced task) is diverged when its `bd`
     closed-ness disagrees with task-completion state in either direction. A
     synced task with no row (deleted or reparented) is diverged too: status
-    `missing`. A row absent from ordinal_map (no linked task) is skipped entirely -- not
+    `missing`; an id in `absent` (bd confirmed it no longer exists) keeps
+    that status but is not counted. A row absent from ordinal_map (no linked task) is skipped entirely -- not
     counted, not present in task_status_by_id. A task of a `superseded` plan
     id is never complete and a human closes it: status `superseded`, never
     diverged."""
@@ -2467,7 +2468,7 @@ def _compute_diverged(rows, ordinal_map, completed_ids, superseded=frozenset()):
     for issue_id, plan_id in ordinal_map.items():
         if issue_id not in task_status_by_id and plan_id not in superseded:
             task_status_by_id[issue_id] = "missing"
-            diverged_count += 1
+            diverged_count += issue_id not in absent
     return diverged_count, task_status_by_id
 
 
@@ -3864,8 +3865,17 @@ def _count_beads(phase, epic_id, rows):
     blocking_open = open_count + unmapped_open
 
     completed_ids = _resolve_completed_task_ids(phase)
+    # gsd-beads-i7e7.76: bd cleanup/prune/gc delete closed rows. Only bd's
+    # confirmed absence exempts a completed task's missing bead; a row found
+    # elsewhere or a failed lookup stays diverged.
+    listed = {r.get("id") for r in rows}
+    gone_done = [i for i in ordinal_map if i in completed_ids and i not in listed]
+    try:
+        absent = set(gone_done) - _bd_rows_by_id(gone_done).keys()
+    except _BD_CALL_ERRORS:
+        absent = set()
     diverged_count, task_status_by_id = _compute_diverged(
-        rows, ordinal_map, completed_ids, phase.superseded()
+        rows, ordinal_map, completed_ids, phase.superseded(), absent
     )
     if degraded_plans:
         # A plan that failed to parse hides its issues from ordinal_map, and

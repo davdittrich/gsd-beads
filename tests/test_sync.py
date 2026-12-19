@@ -12381,10 +12381,11 @@ class TestShipGate(unittest.TestCase):
     other outcome blocks. Only a disabled project or a phase the user listed in
     `beads.legacy_phases` may pass without BEADS.md."""
 
-    def _run(self, beads_md=None, config=None, arg=None, live=None, plan=None, summary=None):
+    def _run(self, beads_md=None, config=None, arg=None, live=None, plan=None, summary=None, lookup=None):
         """`arg` is a phase token resolved from the project root (the shape
         the manifest gate passes); default is the absolute phase dir. `live` is
-        the `bd list` result (default: no rows)."""
+        the `bd list` result (default: no rows); `lookup` answers a second bd
+        call (none allowed when unset)."""
         with tempfile.TemporaryDirectory() as tmp:
             phase_dir = _write_ship_override_workspace(Path(tmp), beads_md)
             if config is not None:
@@ -12397,11 +12398,13 @@ class TestShipGate(unittest.TestCase):
             (Path(tmp) / ".planning" / "STATE.md").write_text("### Blockers/Concerns\n", encoding="utf-8")
             out, err = io.StringIO(), io.StringIO()
             before = _tree(Path(tmp))
-            with mock.patch.object(sync, "run_bd", side_effect=[live or _completed(0, stdout="[]")]), \
+            bd = [live or _completed(0, stdout="[]"), *([lookup] if lookup is not None else [])]
+            with mock.patch.object(sync, "run_bd", side_effect=bd) as run_bd, \
                     contextlib.redirect_stderr(err), contextlib.redirect_stdout(out), _in_dir(tmp):
                 code = sync.main(["ship-gate", str(phase_dir) if arg is None else arg])
             self.assertEqual(_tree(Path(tmp)), before, "ship-gate wrote something")
         self.last_stdout = out.getvalue()
+        self.bd_calls = [c.args[0] for c in run_bd.call_args_list]
         return code, err.getvalue()
 
     def test_phase_token_resolves_from_the_project_root(self):
@@ -12452,6 +12455,29 @@ class TestShipGate(unittest.TestCase):
         code, err = self._run(_ship_override_beads_md_text(blocking_open=0, diverged=0))
         self.assertEqual(code, 1)
         self.assertIn("diverged=2", err)
+        self.assertEqual(len(self.bd_calls), 1, "an incomplete task's missing bead needs no lookup")
+
+    def test_completed_task_bead_confirmed_absent_passes(self):
+        """gsd-beads-i7e7.76: bd cleanup/prune/gc delete closed rows. One
+        batched lookup of the completed missing ids confirms them absent."""
+        clean = _ship_override_beads_md_text(blocking_open=0, diverged=0)
+        code, err = self._run(clean, summary="---\nstatus: complete\n---\n", lookup=_completed(0, stdout="[]"))
+        self.assertEqual((code, err), (0, ""))
+        self.assertEqual(self.bd_calls[1][:4], ["bd", "list", "--id", "regen-epic.1,regen-epic.2"])
+
+    def test_completed_task_bead_found_elsewhere_or_lookup_failed_blocks(self):
+        clean = _ship_override_beads_md_text(blocking_open=0, diverged=0)
+        for name, lookup, diverged in (
+            ("moved open", _completed(0, stdout='[{"id": "regen-epic.1", "status": "open"}]'), 1),
+            ("moved closed", _completed(0, stdout='[{"id": "regen-epic.1", "status": "closed"}]'), 1),
+            ("lookup failed", _completed(1, stderr="database is locked"), 2),
+            ("lookup unparseable", _completed(0, stdout="{"), 2),
+            ("lookup timed out", subprocess.TimeoutExpired("bd", 1), 2),
+        ):
+            with self.subTest(name):
+                code, err = self._run(clean, summary="---\nstatus: complete\n---\n", lookup=lookup)
+                self.assertEqual(code, 1)
+                self.assertIn(f"diverged={diverged}", err)
 
     def test_non_zero_or_unknown_counts_block(self):
         for blocking_open, diverged in ((2, 0), (0, 1), ("unknown", 0), (0, "unknown")):
