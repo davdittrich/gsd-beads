@@ -556,6 +556,10 @@ class Phase(NamedTuple):
     roadmap_path: Optional[Path]
     state_path: Optional[Path]
 
+    def gsd(self, *args):
+        """`_gsd` in this phase's scope."""
+        return _gsd(self.root, self.project, self.ws, *args)
+
     def config(self, key, default):
         """`beads.<key>` in this phase's scope, read leaf by leaf: a scoped
         config.json inherits the root's other leaves. A wrong-typed value
@@ -563,7 +567,7 @@ class Phase(NamedTuple):
         default returns the value as stored, None when absent."""
         # config-get takes a string --default verbatim and parses any other as JSON.
         raw = default if isinstance(default, str) else json.dumps(default)
-        value = _gsd(self.root, self.project, self.ws, "config-get", f"beads.{key}", "--default", raw)
+        value = self.gsd("config-get", f"beads.{key}", "--default", raw)
         return value if default is None or isinstance(value, type(default)) else default
 
     @property
@@ -601,11 +605,11 @@ class Phase(NamedTuple):
 
     def _listed(self, kind):
         """Phase-relative `plans` or `summaries` files gsd-core lists, superseded included."""
-        return _gsd(self.root, self.project, self.ws, "phases", "list", "--type", kind, "--phase", self.padded)["files"]
+        return self.gsd("phases", "list", "--type", kind, "--phase", self.padded)["files"]
 
     def _index(self):
         """{plan id: has_summary} of the live plans, in gsd-core wave order."""
-        data = _gsd(self.root, self.project, self.ws, "phase-plan-index", self.padded)
+        data = self.gsd("phase-plan-index", self.padded)
         has = {p["id"]: p["has_summary"] for p in data["plans"]}
         return {i: has[i] for w in sorted(data["waves"], key=int) for i in data["waves"][w]}
 
@@ -1521,12 +1525,33 @@ def summary_candidates(plan_file):
 
 def _scope_phases(phase):
     """Every phase gsd-core resolves among `phase`'s sibling directories (its
-    scope's phases/), `phase` itself included; other directories are skipped."""
+    scope's phases/), `phase` itself included. A directory it does not
+    resolve is skipped only when it holds no *PLAN*.md file, else
+    PlanParseError: gsd-core answers "no phase" for an ambiguous number and
+    for its own internal errors, so that answer does not prove "not a phase"."""
     for other in sorted(p for p in phase.dir.parent.iterdir() if p.is_dir()):
-        try:
-            yield phase if other == phase.dir else resolve_phase(other)
-        except (ValueError, OSError, RuntimeError):
+        if other == phase.dir:
+            yield phase
             continue
+        try:
+            resolved = resolve_phase(other)
+        except (ValueError, OSError, RuntimeError) as exc:
+            if any(_PLAN_FILE_RE.search(f.name) for f in other.rglob("*")):
+                raise PlanParseError(
+                    f"phase {_sanitize_notice_value(other.name, 200)} not resolved: {_sanitize_notice_value(exc, 200)}"
+                ) from exc
+            continue
+        yield resolved
+
+
+_PLAN_FILE_RE = re.compile(r"PLAN.*\.md\Z", re.IGNORECASE)  # glob *PLAN*.md
+
+
+def _scope_plans(phase):
+    """(phase, plan path) for every plan of every phase in `phase`'s scope."""
+    for other in _scope_phases(phase):
+        for plan_path in other.plans().values():
+            yield other, plan_path
 
 
 def collect_all_task_files(phase):
@@ -1538,15 +1563,14 @@ def collect_all_task_files(phase):
     a raw path component in artifact text.
     """
     index = {}
-    for other in _scope_phases(phase):
-        for plan_path in other.plans().values():
-            try:
-                _, _, tasks = parse_plan(plan_path)
-            except (OSError, UnicodeDecodeError):
-                continue
-            for task in tasks:
-                if task["beads_id"] and task["files"]:
-                    index.setdefault(task["beads_id"], []).extend(task["files"])
+    for _, plan_path in _scope_plans(phase):
+        try:
+            _, _, tasks = parse_plan(plan_path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        for task in tasks:
+            if task["beads_id"] and task["files"]:
+                index.setdefault(task["beads_id"], []).extend(task["files"])
     return index
 
 
@@ -1770,15 +1794,14 @@ def resolve_milestone_epic(phase):
     legacy_title = f"Milestone {milestone_token}: {legacy_name_m.group(1) if legacy_name_m else ''}"
 
     candidate_ids = []
-    for other in _scope_phases(phase):
-        for plan_path in other.plans().values():
-            try:
-                _, plan_frontmatter, _ = parse_plan(plan_path)
-            except (OSError, UnicodeDecodeError):
-                continue
-            epic_id = parse_beads_epic(plan_frontmatter)
-            if epic_id is not None and epic_id not in candidate_ids:
-                candidate_ids.append(epic_id)
+    for _, plan_path in _scope_plans(phase):
+        try:
+            _, plan_frontmatter, _ = parse_plan(plan_path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        epic_id = parse_beads_epic(plan_frontmatter)
+        if epic_id is not None and epic_id not in candidate_ids:
+            candidate_ids.append(epic_id)
 
     closed_matches = []
     for candidate_id in candidate_ids:
@@ -2141,11 +2164,10 @@ def collect_epic_task_ids(phase, epic_id):
 
 def _milestone_scoped(phase):
     """True when `phase`'s scope runs beads.epic_per=milestone, i.e. its
-    epic is shared with every other phase of the milestone (gsd-beads-cjbc.9)."""
-    try:
-        return read_epic_per(phase) == "milestone"
-    except (ValueError, OSError, RuntimeError):
-        return False
+    epic is shared with every other phase of the milestone (gsd-beads-cjbc.9).
+    A config failure raises ValueError: per-phase mode would make a sibling
+    phase's children look orphaned."""
+    return read_epic_per(phase) == "milestone"
 
 
 def collect_scope_task_ids(phase, epic_id):
@@ -2719,11 +2741,10 @@ def _plan_authority_error(plan_path):
 
 def _milestone_authority_error(phase):
     """Return the first invalid plan authority scanned by milestone epic lookup."""
-    for other in _scope_phases(phase):
-        for plan_path in other.plans().values():
-            authority_error = _plan_authority_error(plan_path)
-            if authority_error:
-                return f"{other.dir.name}/{plan_path.name}: {authority_error}"
+    for other, plan_path in _scope_plans(phase):
+        authority_error = _plan_authority_error(plan_path)
+        if authority_error:
+            return f"{other.dir.name}/{plan_path.name}: {authority_error}"
     return None
 
 
@@ -2882,14 +2903,19 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
     except ValueError as exc:
         return _fail_preflight(phase.state_path, f"create-issues: {plan_path.name}: {exc}")
 
-    if stored_epic_id is None and read_epic_per(phase) == "milestone":
-        authority_error = _milestone_authority_error(phase)
-        if authority_error:
-            print(
-                f"milestone epic authority preflight failed in {authority_error}",
-                file=sys.stderr,
-            )
-            return 1
+    try:
+        authority_error = None
+        if stored_epic_id is None and read_epic_per(phase) == "milestone":
+            authority_error = _milestone_authority_error(phase)
+    except ValueError as exc:
+        print(f"create-issues: milestone epic preflight failed: {exc}", file=sys.stderr)
+        return 1
+    if authority_error:
+        print(
+            f"milestone epic authority preflight failed in {authority_error}",
+            file=sys.stderr,
+        )
+        return 1
 
     if not bd_available():
         _skip_bd_unavailable(phase.state_path, "beads-sync")
@@ -3015,6 +3041,10 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
         return 1
     except IdentityPersistError as exc:
         return _fail_preflight(phase.state_path, str(exc))
+    except ValueError as exc:
+        # gsd-tools or a sibling phase unresolved (PlanParseError, GsdToolsError).
+        print(f"create-issues: {exc}", file=sys.stderr)
+        return 1
     except (RuntimeError, OSError) as exc:
         print(NOTICE)
         append_state_blocker(
@@ -3093,9 +3123,9 @@ def create_issues(plan_arg, allow_strip=None, phase=None):
             current_ids = {tid for tid in task_ids if tid} | collect_scope_task_ids(
                 phase, epic_id
             )
-        except PlanParseError as exc:
-            # A plan whose ids are unknown makes its issues look orphaned.
-            print(f"create-issues: orphan sweep skipped, a plan failed to parse: {exc}", file=sys.stderr)
+        except ValueError as exc:
+            # A plan, sibling phase or epic_per that is unknown makes issues look orphaned.
+            print(f"create-issues: orphan sweep skipped: {exc}", file=sys.stderr)
             children = []
             current_ids = set()
         # Another scope's or phase's child is never this sync's orphan.
@@ -3777,7 +3807,11 @@ def _count_beads(phase, epic_id, rows):
     degraded_plans = []
     ordinal_map = _resolve_task_ordinal_map(phase, degraded_plans)
     unmapped_open = 0
-    if _milestone_scoped(phase):
+    try:
+        milestone = _milestone_scoped(phase)
+    except ValueError as exc:
+        return None, f"beads.epic_per unknown ({exc})"
+    if milestone:
         problem = None
         if degraded_plans:
             # The ordinal map filters the shared epic's rows: a plan that
@@ -3786,7 +3820,7 @@ def _count_beads(phase, epic_id, rows):
         else:
             try:
                 known_ids = collect_scope_task_ids(phase, epic_id) | ordinal_map.keys()
-            except (PlanParseError, OSError) as exc:
+            except (ValueError, OSError) as exc:
                 # A sibling phase's issues cannot be told apart from stray ones.
                 problem = f"sibling plan unreadable ({exc})"
         if problem:
@@ -3982,7 +4016,7 @@ def _gsd_verification_status(phase):
     None when gsd-tools cannot answer (`_gsd`) or its `status` is not one of
     those tokens: the caller then trusts the frontmatter alone."""
     try:
-        data = _gsd(phase.root, phase.project, phase.ws, "query", "verification.status", str(phase.dir))
+        data = phase.gsd("query", "verification.status", str(phase.dir))
     except GsdToolsError:
         return None
     token = data.get("status") if isinstance(data, dict) else None
@@ -4038,7 +4072,11 @@ def close_phase_epic(phase_dir_arg, ws=None):
     if verdict not in (None, "passed"):
         print(f"close-phase-epic: gsd-core reports verification {verdict} -- epic left open")
         return 0
-    if regenerate_beads_md(phase) != 0:
+    try:
+        regenerated = regenerate_beads_md(phase)
+    except (ValueError, *_BD_CALL_ERRORS):
+        regenerated = 1
+    if regenerated != 0:
         print("close-phase-epic: BEADS.md regeneration failed -- epic left open")
         return 0
     try:
@@ -4190,18 +4228,17 @@ def render_status_mapping(phase_dir_arg, ws=None):
     ordinal_map = _resolve_task_ordinal_map(phase)
     completed_ids = _resolve_completed_task_ids(phase)
     _diverged_count, task_status_by_id = _compute_diverged(rows, ordinal_map, completed_ids, phase.superseded())
-    table_rows = rows
-    if _milestone_scoped(phase):
-        table_rows = [r for r in rows if r.get("id") in ordinal_map]
-    table = _render_beads_md_table(table_rows, ordinal_map, task_status_by_id)
-
     try:
         current_ids = collect_scope_task_ids(phase, epic_id)
-    except PlanParseError:
-        # _resolve_task_ordinal_map above already noted the plan in STATE.md;
-        # an orphan list built without that plan's ids would be wrong.
-        print("beads-status: a plan failed to parse -- mapping unavailable", file=sys.stderr)
+    except ValueError as exc:
+        # _resolve_task_ordinal_map above already noted a bad plan in STATE.md;
+        # an orphan list built without a plan's or sibling phase's ids would be wrong.
+        print(f"beads-status: {_sanitize_notice_value(exc, 200)} -- mapping unavailable", file=sys.stderr)
         return 1
+    table_rows = rows
+    if _milestone_scoped(phase):  # answered (memoized) by collect_scope_task_ids
+        table_rows = [r for r in rows if r.get("id") in ordinal_map]
+    table = _render_beads_md_table(table_rows, ordinal_map, task_status_by_id)
     bd_side_orphans = [(row, None) for row in rows if row.get("id") not in current_ids]
 
     task_side_orphans = []

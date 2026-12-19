@@ -8151,6 +8151,59 @@ class TestMilestoneEpic(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(sync.read_epic_per(_phase_with_config(tmp)), "phase")
 
+    def _sweep(self, epic_per="milestone", unresolved=(), fail_epic_per=False):
+        """create-issues on phase 01 of a shared `ms-epic`; phase 02's plan
+        binds ms-epic.5, no plan names ms-epic.9. Returns the closed ids."""
+        plan_a = _regen_two_task_plan_text().replace("regen-epic", "ms-epic")
+        plan_b = plan_a.replace("ms-epic.1", "ms-epic.5").replace("ms-epic.2", "ms-epic.6").replace(
+            "phase: 01-substrate", "phase: 02-other").replace("plan: 07", "plan: 01")
+
+        def side_effect(argv, **kwargs):
+            if argv[:2] == ["bd", "list"] and "--id" in argv:
+                ids = argv[argv.index("--id") + 1].split(",")
+                return _completed(0, stdout=json.dumps([{"id": i} for i in ids]))
+            if argv[:2] == ["bd", "list"]:
+                return _completed(0, stdout=json.dumps([
+                    {"id": f"ms-epic.{n}", "status": "open", "labels": ["gsd-sync"]} for n in (1, 2, 5, 9)
+                ]))
+            if argv[:2] == ["bd", "show"]:
+                return _completed(0, stdout=json.dumps([{"id": argv[2], "title": "Milestone v1.0: milestone"}]))
+            if argv[:2] == ["bd", "close"] or argv[:3] == ["bd", "dep", "add"]:
+                return _completed(0)
+            return _completed(1, stderr=f"unexpected bd invocation: {argv}")
+
+        real_resolve, real_config = sync.resolve_phase, sync.Phase.config
+
+        def resolve(arg, ws=None):
+            if Path(arg).name in unresolved:
+                raise sync.GsdToolsError("gsd-core found no single phase")
+            return real_resolve(arg, ws)
+
+        def config(phase, key, default):
+            if fail_epic_per and key == "epic_per":
+                raise sync.GsdToolsError("gsd-tools config-get exited 1")
+            return real_config(phase, key, default)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            _, dirs = _write_milestone_workspace(Path(tmp), ["01-substrate", "02-other", "03-empty"], epic_per=epic_per)
+            plan = dirs["01-substrate"] / "01-07-PLAN.md"
+            plan.write_text(plan_a, encoding="utf-8")
+            (dirs["02-other"] / "02-01-PLAN.md").write_text(plan_b, encoding="utf-8")
+            with mock.patch("subprocess.run", side_effect=side_effect) as mock_run, \
+                    mock.patch.object(sync, "resolve_phase", side_effect=resolve), \
+                    mock.patch.object(sync.Phase, "config", config), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                sync.create_issues(str(plan))
+        return [c.args[0][2] for c in mock_run.call_args_list if c.args[0][:2] == ["bd", "close"]]
+
+    def test_unresolved_sibling_with_plans_skips_sweep(self):
+        self.assertEqual(self._sweep(), ["ms-epic.9"])  # positive control: B resolves
+        self.assertEqual(self._sweep(unresolved=("02-other",)), [])
+        self.assertEqual(self._sweep(unresolved=("03-empty",)), ["ms-epic.9"])  # no plan file: skipped
+
+    def test_epic_per_failure_skips_sweep(self):
+        self.assertEqual(self._sweep(epic_per=None, fail_epic_per=True), [])
+
     def test_read_epic_per_returns_configured_value(self):
         with tempfile.TemporaryDirectory() as tmp:
             phase = _phase_with_config(tmp, json.dumps({"beads": {"epic_per": "milestone"}}))
