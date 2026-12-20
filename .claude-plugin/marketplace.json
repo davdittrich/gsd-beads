@@ -17,7 +17,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/davdittrich/ponytail-everywhere.git",
-        "sha": "a33fbbf982f9b386a760da8c5ad54cce76a18eac"
+        "sha": "f1a369f802c6b8f33c568567c196ade07b6dd10c"
       },
       "description": "Lazy-ladder discipline, native Quick planner dispatch, and proportionality checks across gsd's lifecycle"
     },
@@ -26,7 +26,7 @@
       "source": {
         "source": "url",
         "url": "https://github.com/davdittrich/sota-numerics.git",
-        "sha": "e2152fc8000e865689ac44fc9b5efc1cc47c3ed4"
+        "sha": "ec323840d188e6e8dbb1b54f7b8d22b65dafd6b9"
       },
       "description": "Makes GSD compare mechanisms before execution and keeps numerical precision and measured performance visible through shipping: four advisory prompts, plus a blocking plan:post gate that requires a compliant Alternatives Considered section on every plan in a phase."
     },
