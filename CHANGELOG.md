@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.15.0
+
+Plugin 1.14.0, capability 0.15.0.
+
+Released 2026-12-28.
+
+### Changed
+- The SessionStart hook writes the gsd-core guide to `.beads/PRIME.md` only in a project with `.planning/`, or in a worktree whose main checkout has it. Any other project gets a short text, which saves about 1.2k tokens per session. The guide replaces the short text at the first session start after `.planning/` exists. An existing `PRIME.md` stays as it is: to get the short text in a project that already holds the guide, delete the file.
+
 ## 0.14.0
 
 Plugin 1.13.0, capability 0.14.0.
