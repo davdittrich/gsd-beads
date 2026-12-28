@@ -66,6 +66,32 @@ run_hook
   || fail "case3: existing real PRIME.md was overwritten"
 pass "case3: existing real PRIME.md is left untouched"
 
+# Case 3b: the gsd-core guide goes only to a gsd project; any other project gets the short text.
+SHORT="$REPO_ROOT/.agents/skills/beads/PRIME-SHORT.md"
+GUIDE="$REPO_ROOT/.agents/skills/beads/PRIME.md"
+WORKDIR="$SCRATCH/case1"
+cmp -s "$WORKDIR/.beads/PRIME.md" "$SHORT" || fail "case3b: no .planning, but not the short text"
+WORKDIR="$SCRATCH/case3b"
+mkdir -p "$WORKDIR/.beads" "$WORKDIR/.planning"
+run_hook
+cmp -s "$WORKDIR/.beads/PRIME.md" "$GUIDE" || fail "case3b: .planning exists, but not the guide"
+cp "$SHORT" "$WORKDIR/.beads/PRIME.md"
+run_hook
+cmp -s "$WORKDIR/.beads/PRIME.md" "$GUIDE" || fail "case3b: the short text was not replaced after .planning appeared"
+pass "case3b: guide with .planning, short text without, short text replaced later"
+
+# Case 3c: a worktree without .planning follows its main checkout.
+MAIN="$SCRATCH/case3c"
+git init -q "$MAIN"
+git -C "$MAIN" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
+mkdir "$MAIN/.planning"
+git -C "$MAIN" worktree add -q "$SCRATCH/case3c-wt"
+WORKDIR="$SCRATCH/case3c-wt"
+mkdir -p "$WORKDIR/.beads"
+run_hook
+cmp -s "$WORKDIR/.beads/PRIME.md" "$GUIDE" || fail "case3c: worktree of a gsd project did not get the guide"
+pass "case3c: a worktree follows .planning of its main checkout"
+
 # Stub plugin root: the real session-start.sh plus an auto-install stub that
 # prints its install notice on stdout, as the real one does on success.
 STUB_ROOT="$SCRATCH/stub-plugin"

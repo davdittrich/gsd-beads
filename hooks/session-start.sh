@@ -4,7 +4,17 @@ set -u
 
 PLUGIN_ROOT="${CLAUDE_PLUGIN_ROOT:-$(cd "$(dirname "$0")/.." && pwd)}"
 SOURCE="$PLUGIN_ROOT/.agents/skills/beads/PRIME.md"
+SHORT="$PLUGIN_ROOT/.agents/skills/beads/PRIME-SHORT.md"
 DEST=".beads/PRIME.md"
+
+# The guide costs about 1.2k tokens per session, so only a gsd project gets it.
+# A worktree often lacks .planning; its main checkout decides then.
+COMMON="$(git rev-parse --git-common-dir 2>/dev/null)" || COMMON=".git"
+if [ ! -d .planning ] && [ ! -d "${COMMON%/*}/.planning" ]; then
+  SOURCE="$SHORT"
+elif [ -d ".beads" ] && [ ! -L ".beads" ] && [ ! -L "$DEST" ] && cmp -s "$DEST" "$SHORT" 2>/dev/null; then
+  cp "$SOURCE" "$DEST" 2>/dev/null || true
+fi
 
 # Review finding: `[ ! -e "$DEST" ]` alone follows symlinks and is false for
 # a dangling one, so a planted dangling symlink at $DEST used to pass this

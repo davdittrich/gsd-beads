@@ -86,7 +86,7 @@ Use agent-local planning tools only for the current turn's execution checklist. 
 - [resources/STEALTH_MODE.md](resources/STEALTH_MODE.md) — git-free/invisible operation via `bd init --stealth`, `bd prime --stealth`, and `BEADS_DIR`.
 - [resources/TROUBLESHOOTING.md](resources/TROUBLESHOOTING.md) — symptom/cause/fix entries for the most common `bd` failures.
 
-`.beads/PRIME.md` carries this project's gsd-tailored `bd prime` override. The plugin's SessionStart hook restores it automatically whenever it's missing — see `.beads/PRIME.md` itself for the lifecycle content. If an untracked file there is unwanted, add `.beads/PRIME.md` to the project's own `.gitignore`.
+`.beads/PRIME.md` carries this project's gsd-tailored `bd prime` override. The plugin's SessionStart hook restores it automatically whenever it's missing: the lifecycle guide in a project with `.planning/`, a short text in any other. The short text gives way to the guide at the first session start after `.planning/` exists. If an untracked file there is unwanted, add `.beads/PRIME.md` to the project's own `.gitignore`.
 
 ### Commands
 

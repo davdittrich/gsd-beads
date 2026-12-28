@@ -84,7 +84,7 @@ If `bd prime` works manually but the hook never fired, the harness may not be pi
 `bd prime` prints beads' stock workflow reminder text — no mention of gsd-core phase epics, sync points, or the ship gate.
 
 ### Cause
-`.beads/PRIME.md` is absent. `bd prime` only overrides its default output when that file exists in the local clone or resolved workspace (`bd prime --help`) — with it missing, it silently falls back to the generic default, not an error.
+`.beads/PRIME.md` is absent, or it is the short text that a project without `.planning/` gets by design. `bd prime` only overrides its default output when that file exists in the local clone or resolved workspace (`bd prime --help`) — with it missing, it silently falls back to the generic default, not an error.
 
 ### Fix
 ```bash
